@@ -15,7 +15,7 @@
 
   header.hero { position:relative; overflow:hidden; min-height:100vh; display:flex; align-items:center;
     background:radial-gradient(60% 60% at 75% 40%, rgba(240,138,28,.22), transparent 70%), radial-gradient(90% 70% at 10% 100%, #1c2029, var(--bg)); }
-  .hero .wrap { display:grid; grid-template-columns:1.1fr .9fr; gap:5vw; align-items:center; padding-top:6vh; padding-bottom:6vh; }
+  .hero .wrap { display:grid; grid-template-columns:.85fr 1.15fr; gap:5vw; align-items:center; padding-top:6vh; padding-bottom:6vh; }
   .eyebrow { text-transform:uppercase; letter-spacing:.18em; font-size:.75rem; color:var(--acc); font-weight:600; }
   h1 { font-size:clamp(2.8rem, 6.5vw, 5.4rem); line-height:.98; letter-spacing:-.03em; margin:.3em 0 .35em; }
   .bar { width:4.2rem; height:4px; background:var(--acc); margin:0 0 1.6rem; border-radius:2px; }
@@ -29,10 +29,10 @@
   .btn { display:inline-block; margin-top:.8rem; background:var(--acc); color:#1a1205; text-decoration:none; font-weight:650; padding:.75em 1.4em; border-radius:999px; transition:transform .15s, box-shadow .15s; }
   .btn:hover { transform:translateY(-2px); box-shadow:0 10px 30px rgba(240,138,28,.35); }
 
-  .phone { position:relative; justify-self:center; width:min(330px, 72vw); aspect-ratio:392/850; padding:12px; border-radius:46px;
+  .device { position:relative; width:100%; aspect-ratio:1280/736; padding:8px; border-radius:16px;
     background:linear-gradient(145deg, #3a3d44, #15171b 40%, #2b2e34); box-shadow:0 40px 120px rgba(0,0,0,.6), 0 0 0 1px rgba(255,255,255,.08), inset 0 0 0 2px rgba(255,255,255,.05); }
-  .phone::after { content:""; position:absolute; inset:-30% -40%; z-index:-1; background:radial-gradient(closest-side, rgba(240,138,28,.28), transparent); filter:blur(20px); }
-  .phone video { width:100%; height:100%; object-fit:cover; border-radius:35px; display:block; background:#000; }
+  .device::after { content:""; position:absolute; inset:-25% -20%; z-index:-1; background:radial-gradient(closest-side, rgba(240,138,28,.28), transparent); filter:blur(20px); }
+  .device video { width:100%; height:100%; object-fit:cover; border-radius:9px; display:block; background:#000; }
 
   section { padding:14vh 0; border-top:1px solid var(--line); }
   h2 { font-size:clamp(1.9rem, 3.6vw, 2.8rem); letter-spacing:-.02em; line-height:1.05; margin:.3em 0 1.2em; }
@@ -55,7 +55,7 @@
 
   @media (max-width: 860px) {
     .hero .wrap { grid-template-columns:1fr; text-align:left; }
-    .phone { order:2; }
+    .device { order:2; }
     .steps, .tech { grid-template-columns:1fr; }
     .qr { width:128px; height:128px; }
   }
@@ -80,8 +80,8 @@
         </div>
       </div>
     </div>
-    <div class="phone">
-      <video src="assets/videos/Wandleuchte%20demo.mp4" poster="assets/videos/poster.jpg" autoplay muted loop playsinline preload="metadata" aria-label="Bildschirmaufnahme der App auf Android"></video>
+    <div class="device">
+      <video src="assets/videos/demo.mp4" poster="assets/videos/poster-demo.jpg" autoplay muted loop playsinline preload="metadata" aria-label="Bildschirmaufnahme des Editors: Wandleuchte wird im Wohnzimmerfoto platziert und eingestellt"></video>
     </div>
   </div>
 </header>
