@@ -419,14 +419,15 @@ function loadCV() {
   }));
 }
 
-const MATCH_PX = 960;
+const MATCH_PX = 1600; // white walls + repetitive wood/wicker: 960 px & 3000 ORB found only ~30 matches, this ~140
+const RATIO = 0.8;
 function features(cv, p) {
-  const s = MATCH_PX / Math.max(p.w, p.h), w = Math.round(p.w * s), h = Math.round(p.h * s);
+  const s = Math.min(1, MATCH_PX / Math.max(p.w, p.h)), w = Math.round(p.w * s), h = Math.round(p.h * s);
   const c = Object.assign(document.createElement('canvas'), { width: w, height: h });
   c.getContext('2d').drawImage(p.canvas, 0, 0, w, h);
   const rgba = cv.matFromImageData(c.getContext('2d').getImageData(0, 0, w, h)), gray = new cv.Mat();
   cv.cvtColor(rgba, gray, cv.COLOR_RGBA2GRAY);
-  const orb = new cv.ORB(3000), kp = new cv.KeyPointVector(), desc = new cv.Mat(), none = new cv.Mat();
+  const orb = new cv.ORB(5000), kp = new cv.KeyPointVector(), desc = new cv.Mat(), none = new cv.Mat();
   orb.detectAndCompute(gray, none, kp, desc);
   const pts = Array.from({ length: kp.size() }, (_, i) => kp.get(i).pt);
   [rgba, gray, orb, kp, none].forEach((m) => m.delete());
@@ -440,7 +441,7 @@ function solvePose(cv, a, fa, b, fb) {
   const obj = [], img = [];
   for (let i = 0; i < knn.size(); i++) {
     const m = knn.get(i);
-    if (m.size() < 2 || m.get(0).distance > 0.75 * m.get(1).distance) continue;
+    if (m.size() < 2 || m.get(0).distance > RATIO * m.get(1).distance) continue;
     const pa = fa.pts[m.get(0).queryIdx], pb = fb.pts[m.get(0).trainIdx];
     const z = depthAt(a, pa.x / fa.w, pa.y / fa.h);
     if (!(z > 0.1 && z < 15)) continue;
@@ -452,7 +453,7 @@ function solvePose(cv, a, fa, b, fb) {
   const O = cv.matFromArray(obj.length / 3, 3, cv.CV_64F, obj), I = cv.matFromArray(img.length / 2, 2, cv.CV_64F, img);
   const K = cv.matFromArray(3, 3, cv.CV_64F, [fb.fx, 0, fb.w / 2, 0, fb.fy, fb.h / 2, 0, 0, 1]);
   const dist = cv.Mat.zeros(4, 1, cv.CV_64F), rvec = new cv.Mat(), tvec = new cv.Mat(), inl = new cv.Mat(), R = new cv.Mat();
-  const ok = cv.solvePnPRansac(O, I, K, dist, rvec, tvec, false, 300, 6, 0.99, inl);
+  const ok = cv.solvePnPRansac(O, I, K, dist, rvec, tvec, false, 500, 10, 0.99, inl);
   let res = { inliers: 0 };
   if (ok && inl.rows >= 20) {
     cv.Rodrigues(rvec, R);
@@ -696,29 +697,50 @@ const SNAP_MAX = 0.4; // m; a surface this much *in front* of the lamp is an occ
 function snapped(l, p) {
   let s = l.snap.get(p);
   if (s) return s;
-  // the lamp as placed (pose in the world of the photo it was put in)
   const obj = new THREE.Object3D();
-  orient(obj, l.pos, l.n);
-  // global photo poses are a few cm / degrees off near any given spot (the depth model is not perfectly rigid);
-  // re-solve this photo's pose from matches around the lamp only and carry the lamp over with that local pose
-  const C = l.src && p !== l.src ? localFix(l, p) : null;
-  if (C) obj.applyMatrix4(C);
-  const o = new THREE.Vector3().setFromMatrixPosition(p.cam), dir = obj.position.clone().sub(o), dist = dir.length();
-  dir.divideScalar(dist);
+  orient(obj, l.pos, l.n); // the lamp as placed
+  const o = new THREE.Vector3().setFromMatrixPosition(p.cam);
+  // The depth model is off by different amounts in every photo, so 3D positions carry over only roughly. The wall
+  // does better: its pixels map between photos through a plane homography. Map the lamp's pixel and a pixel 15 cm
+  // above it, and stick both onto this photo's own surface: position and the lamp's up come from there.
+  const H = l.src && p !== l.src ? wallHomography(l, p) : null;
+  const toB = (P) => { // world point (as seen in photo src) -> ray of photo p through the mapped pixel
+    const v = P.clone().applyMatrix4(l.src.cam.clone().invert()).applyMatrix4(l.src.proj);
+    const x = (v.x + 1) / 2 * l.src.feat.w, y = (1 - v.y) / 2 * l.src.feat.h, w = H[6] * x + H[7] * y + H[8];
+    const u = (H[0] * x + H[1] * y + H[2]) / w / p.feat.w, t = (H[3] * x + H[4] * y + H[5]) / w / p.feat.h;
+    return new THREE.Vector3(u * 2 - 1, 1 - t * 2, 0.5).applyMatrix4(p.proj.clone().invert()).applyMatrix4(p.cam).sub(o).normalize();
+  };
+  const dir = H ? toB(l.pos) : l.pos.clone().sub(o).normalize();
+  // expected distance: where the ray meets the lamp's wall plane
+  const den = dir.dot(l.n), te = Math.abs(den) > 0.05 ? l.pos.clone().sub(o).dot(l.n) / den : -1;
+  const dist = te > 0 ? te : l.pos.distanceTo(o);
   const hit = new THREE.Raycaster(o, dir).intersectObject(p.mesh)[0];
-  // only the distance comes from this photo's surface: behind the lamp always snap (a floating lamp is never right),
-  // in front only within SNAP_MAX (else it is an occluder, e.g. a chair); the orientation stays the carried-over one,
-  // since normals from a grazing view are unreliable and tip the lamp toward the camera
-  if (hit && hit.distance - dist > -SNAP_MAX) obj.position.copy(hit.point);
+  // surface behind the expected spot: always snap (a floating lamp is never right); far in front: an occluder
+  // (e.g. a chair), so the lamp stays behind it. Depth disagrees by tens of cm between photos, hence the relative margin.
+  const onSurface = hit && hit.distance - dist > -Math.max(SNAP_MAX, 0.25 * dist);
+  obj.position.copy(onSurface ? hit.point : o.clone().addScaledVector(dir, dist));
+  if (H && onSurface) {
+    const up = new THREE.Vector3(0, 1, 0).applyQuaternion(obj.quaternion);
+    const hu = new THREE.Raycaster(o, toB(l.pos.clone().addScaledVector(up, 0.15))).intersectObject(p.mesh)[0];
+    if (hu) { // keep the wall normal, take the roll from the mapped up pixel
+      const z = l.n.clone().normalize(), y = hu.point.sub(hit.point);
+      y.addScaledVector(z, -y.dot(z));
+      if (y.lengthSq() > 1e-6) {
+        y.normalize();
+        obj.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(y.clone().cross(z), y, z));
+      }
+    }
+  }
   l.snap.set(p, (s = { pos: obj.position.clone(), q: obj.quaternion.clone() }));
   return s;
 }
 // src/uv: the photo and normalized pixel (v from top) where the lamp was put, for carrying it into the other photos
 function moveLamp(l, pos, n, src = null, uv = null) { Object.assign(l, { pos: pos.clone(), n: n.clone(), src, uv }); l.snap.clear(); }
 
-// world->world correction for photo b near lamp l: b.cam * view, with view = b's pose re-solved (PnP) from matches
-// within a radius of the lamp's pixel in its source photo a. Nearby lamps get nearly the same fix, so their layout holds.
-function localFix(l, b) {
+// homography src -> b (feature pixels) of the lamp's wall: matches near the lamp's pixel whose point (from src's depth)
+// lies near the lamp's plane. ponytail: a picture leaning against the wall passes as wall (depth can't tell ~10 cm
+// apart); next to it that is a close enough local plane. Few points or a bad fit -> null, the global pose is used.
+function wallHomography(l, b) {
   const a = l.src, cv = cvLib, fa = a.feat, fb = b.feat;
   if (!cv || !fa || !fb || !b.posed) return null;
   a.pairs ??= new Map();
@@ -729,7 +751,7 @@ function localFix(l, b) {
     pr = [];
     for (let i = 0; i < knn.size(); i++) {
       const m = knn.get(i);
-      if (m.size() < 2 || m.get(0).distance > 0.75 * m.get(1).distance) continue;
+      if (m.size() < 2 || m.get(0).distance > RATIO * m.get(1).distance) continue;
       const pa = fa.pts[m.get(0).queryIdx], pb = fb.pts[m.get(0).trainIdx], z = depthAt(a, pa.x / fa.w, pa.y / fa.h);
       if (!(z > 0.1 && z < 15)) continue;
       const P = new THREE.Vector3((pa.x - fa.w / 2) / fa.fx * z, -(pa.y - fa.h / 2) / fa.fy * z, -z).applyMatrix4(a.cam);
@@ -738,36 +760,20 @@ function localFix(l, b) {
     bf.delete(); knn.delete();
     a.pairs.set(b, pr);
   }
-  const cx = l.uv.x * fa.w, cy = l.uv.y * fa.h;
+  const cx = l.uv.x * fa.w, cy = l.uv.y * fa.h, tol = Math.max(0.05, 0.03 * l.pos.distanceTo(new THREE.Vector3().setFromMatrixPosition(a.cam)));
+  const onWall = pr.filter((m) => Math.abs(m[4].clone().sub(l.pos).dot(l.n)) < tol);
   let sel = [];
-  for (const R of [0.2, 0.3, 0.45]) {
+  for (const R of [0.2, 0.3, 0.45, 0.7]) {
     const r2 = (R * Math.max(fa.w, fa.h)) ** 2;
-    sel = pr.filter((m) => (m[0] - cx) ** 2 + (m[1] - cy) ** 2 < r2);
-    if (sel.length >= 30) break;
+    sel = onWall.filter((m) => (m[0] - cx) ** 2 + (m[1] - cy) ** 2 < r2);
+    if (sel.length >= 25) break;
   }
-  if (sel.length < 20) return null;
-  const O = cv.matFromArray(sel.length, 3, cv.CV_64F, sel.flatMap((m) => [m[4].x, m[4].y, m[4].z]));
-  const I = cv.matFromArray(sel.length, 2, cv.CV_64F, sel.flatMap((m) => [m[2], m[3]]));
-  const K = cv.matFromArray(3, 3, cv.CV_64F, [fb.fx, 0, fb.w / 2, 0, fb.fy, fb.h / 2, 0, 0, 1]);
-  const dist = cv.Mat.zeros(4, 1, cv.CV_64F), R = new cv.Mat(), inl = new cv.Mat();
-  // start from the global pose, so a weak local set only nudges it
-  const view = b.cam.clone().invert().elements; // column-major
-  const r0 = [view[0], view[4], view[8], -view[1], -view[5], -view[9], -view[2], -view[6], -view[10]];
-  const R0 = cv.matFromArray(3, 3, cv.CV_64F, r0), rvec = new cv.Mat();
-  cv.Rodrigues(R0, rvec);
-  const tvec = cv.matFromArray(3, 1, cv.CV_64F, [view[12], -view[13], -view[14]]);
-  let out = null;
-  const ok = cv.solvePnPRansac(O, I, K, dist, rvec, tvec, true, 300, 4, 0.99, inl);
-  if (ok && inl.rows >= 15) {
-    cv.Rodrigues(rvec, R);
-    const r = R.data64F, t = tvec.data64F;
-    const v = new THREE.Matrix4().set(r[0], r[1], r[2], t[0], -r[3], -r[4], -r[5], -t[1], -r[6], -r[7], -r[8], -t[2], 0, 0, 0, 1);
-    out = b.cam.clone().multiply(v);
-    // a wild local solution (few, badly spread points) is worse than the global pose
-    const e = new THREE.Euler().setFromRotationMatrix(out), shift = new THREE.Vector3().setFromMatrixPosition(out);
-    if (Math.max(Math.abs(e.x), Math.abs(e.y), Math.abs(e.z)) > 0.25 || shift.length() > 1.5) out = null;
-  }
-  [O, I, K, dist, R, inl, R0, rvec, tvec].forEach((m) => m.delete());
+  if (sel.length < 12) return null;
+  const A = cv.matFromArray(sel.length, 2, cv.CV_32F, sel.flatMap((m) => [m[0], m[1]]));
+  const B = cv.matFromArray(sel.length, 2, cv.CV_32F, sel.flatMap((m) => [m[2], m[3]]));
+  const mask = new cv.Mat(), H = cv.findHomography(A, B, cv.RANSAC, 5, mask);
+  const out = !H.empty() && cv.countNonZero(mask) >= 10 ? Array.from(H.data64F) : null;
+  [A, B, mask, H].forEach((m) => m.delete());
   return out;
 }
 
