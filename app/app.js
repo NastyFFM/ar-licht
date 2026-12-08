@@ -70,7 +70,7 @@ const isWall = (n) => Math.abs(n.dot(UP)) < 0.7;
 const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, preserveDrawingBuffer: true });
 renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
 renderer.xr.enabled = true;
-$('#editor').appendChild(renderer.domElement);
+$('#stage').appendChild(renderer.domElement);
 const scene = new THREE.Scene();
 scene.add(new THREE.HemisphereLight(0xffffff, 0x333333, 1.2));
 const camera = new THREE.PerspectiveCamera(60, 1, 0.01, 100);
@@ -691,7 +691,7 @@ function setProjection(m) {
 
 function fitCanvas(p) {
   const a = p.w / p.h;
-  let W = innerWidth, H = innerHeight;
+  let W = $('#stage').clientWidth, H = $('#stage').clientHeight; // PC: the stage left of the settings column
   if (W / H > a) W = H * a; else H = W / a;
   renderer.setSize(Math.round(W), Math.round(H));
 }
@@ -910,31 +910,42 @@ function rebuildLamp(l) {
   if (l === selected) l.group.add(ring);
 }
 
+// one lamp per scene: the panel always shows it; selecting only shows the ring and allows dragging
 function selectLamp(l) {
   ring.removeFromParent();
   selected = l;
+  if (l) l.group.add(ring);
+  syncPanel();
+}
+function syncPanel() {
+  const l = lamps[0];
   $('#props').classList.toggle('hidden', !l);
-  $('#add').disabled = lamps.length >= MAX_LIGHTS;
+  $('#add').classList.toggle('hidden', !!l);
   if (!l) return;
-  l.group.add(ring);
   $('#kelvin').value = l.kelvin;
   $('#power').value = l.power;
+  $('#kOut').textContent = `${l.kelvin} K`;
+  $('#pOut').textContent = `${Math.round((l.power / 4) * 100)} %`;
   document.querySelectorAll('#types button').forEach((b) => b.classList.toggle('on', b.dataset.kind === l.kind));
 }
 
 $('#types').append(...Object.entries(LAMPS).map(([k, d]) => {
   const b = Object.assign(document.createElement('button'), { textContent: d.name });
   b.dataset.kind = k;
-  b.onclick = () => { selected.kind = k; rebuildLamp(selected); selectLamp(selected); };
+  b.onclick = () => { lamps[0].kind = k; rebuildLamp(lamps[0]); syncPanel(); };
   return b;
 }));
-$('#kelvin').oninput = (e) => { selected.kelvin = +e.target.value; rebuildLamp(selected); };
-$('#power').oninput = (e) => { selected.power = +e.target.value; };
+$('#kelvin').oninput = (e) => { lamps[0].kelvin = +e.target.value; rebuildLamp(lamps[0]); syncPanel(); };
+$('#power').oninput = (e) => { lamps[0].power = +e.target.value; syncPanel(); };
 $('#snap').onchange = (e) => { SNAP_DEG = +e.target.value; lamps.forEach((l) => l.snap.clear()); };
 $('#amb').oninput = (e) => { lightUniforms.amb.value = +e.target.value; };
-$('#del').onclick = () => { selected.group.removeFromParent(); lamps.splice(lamps.indexOf(selected), 1); selectLamp(null); };
-$('#desel').onclick = () => selectLamp(null);
-$('#add').onclick = () => { addMode = !addMode; $('#add').classList.toggle('on', addMode); $('#hint').classList.toggle('hidden', !addMode); };
+$('#del').onclick = () => { lamps.splice(0).forEach((l) => l.group.removeFromParent()); selectLamp(null); };
+$('#add').onclick = () => {
+  addMode = !addMode;
+  $('#add').classList.toggle('on', addMode);
+  $('#hint').classList.toggle('hidden', !addMode);
+  $('#stage').classList.toggle('adding', addMode);
+};
 
 // ---------- editor: picking ----------
 const ray = new THREE.Raycaster();

@@ -39,24 +39,51 @@
   #shutter { width:72px; height:72px; padding:0; border:4px solid #fff; background:rgba(255,255,255,.25); font-weight:700; }
   #ar .crosshair { position:absolute; left:50%; top:50%; width:28px; height:28px; margin:-14px; border:2px solid #fff; border-radius:50%; pointer-events:none; }
 
+  /* editor: phone = photo full screen, room bar on top, compact lamp sheet at the bottom;
+     PC landscape = photo stage left, fixed settings column right */
   #editor { background:#000; }
-  #editor canvas { position:absolute; left:50%; top:50%; transform:translate(-50%,-50%); touch-action:none; }
-  .top, .bottom { z-index:1; }
-  .top { position:absolute; top:max(.8rem, env(safe-area-inset-top)); left:.8rem; right:.8rem; display:flex; gap:.6rem; align-items:center; background:var(--panel); padding:.5em .9em; border-radius:14px; }
-  .top select { background:transparent; color:var(--mut); border:1px solid rgba(255,255,255,.15); border-radius:8px; padding:.25em .4em; font:inherit; font-size:.85em; }
-  .top label { flex:1; display:flex; gap:.6em; align-items:center; font-size:.85em; color:var(--mut); }
-  input[type=range] { flex:1; accent-color:var(--acc); }
-  .bottom { position:absolute; bottom:max(.8rem, env(safe-area-inset-bottom)); left:.8rem; right:.8rem; display:flex; flex-direction:column; gap:.6rem; }
-  #props { background:var(--panel); border-radius:14px; padding:.8em; display:grid; gap:.6em; }
-  #props .types { display:flex; gap:.4em; flex-wrap:wrap; }
-  #props .types button { padding:.45em .9em; font-size:.9em; }
-  #props label { display:flex; gap:.6em; align-items:center; font-size:.85em; color:var(--mut); }
-  #props label span { width:7.5em; }
-  .row { display:flex; gap:.6rem; align-items:center; }
+  #stage { position:absolute; inset:0; overflow:hidden; }
+  #stage canvas { position:absolute; left:50%; top:50%; transform:translate(-50%,-50%); touch-action:none; }
+  #stage.adding canvas { cursor:crosshair; }
+  #panel h2 { font-size:.8rem; font-weight:600; color:var(--fg); margin:0 0 .2em; }
+  #panel label { display:grid; grid-template-columns:7.2em 1fr auto; gap:.6em; align-items:center; font-size:.85em; color:var(--mut); }
+  #panel output { font-variant-numeric:tabular-nums; color:var(--fg); min-width:3.6em; text-align:right; }
+  #panel select { background:#22252c; color:var(--fg); border:1px solid rgba(255,255,255,.12); border-radius:8px; padding:.35em .5em; font:inherit; }
+  .group { display:grid; gap:.7em; }
+  input[type=range] { width:100%; accent-color:var(--acc); }
+  .types { display:flex; gap:.4em; flex-wrap:wrap; }
+  .types button { padding:.45em .9em; font-size:.9em; }
+  #del { justify-self:start; background:transparent; color:var(--mut); padding:.4em 0; text-decoration:underline; text-underline-offset:3px; }
+  #del:hover { color:var(--fg); }
+  .strip { position:absolute; left:.8rem; right:.8rem; bottom:max(.8rem, env(safe-area-inset-bottom)); display:flex; gap:.6rem; align-items:center; z-index:1; }
   #thumbs { display:flex; gap:.5rem; overflow-x:auto; flex:1; }
-  #thumbs img { height:56px; border-radius:8px; border:2px solid transparent; cursor:pointer; }
-  #thumbs img.on { border-color:var(--acc); }
-  #hint { text-align:center; font-size:.9em; background:var(--panel); border-radius:10px; padding:.4em; }
+  #thumbs img { height:64px; border-radius:8px; opacity:.6; cursor:pointer; border:2px solid transparent; }
+  #thumbs img.on { opacity:1; border-color:var(--acc); }
+  #hint { position:absolute; left:50%; top:max(4.5rem, calc(env(safe-area-inset-top) + 4rem)); transform:translateX(-50%); z-index:1; font-size:.9em; background:var(--panel); border-radius:999px; padding:.5em 1.1em; white-space:nowrap; }
+  button:focus-visible, input:focus-visible, select:focus-visible { outline:2px solid var(--acc); outline-offset:2px; }
+
+  /* phone */
+  #panel .room { position:absolute; z-index:1; top:max(.8rem, env(safe-area-inset-top)); left:.8rem; right:.8rem; background:var(--panel); border-radius:14px; padding:.6em .9em; grid-template-columns:1fr auto; }
+  #panel .room h2 { display:none; }
+  #panel .room label { grid-template-columns:auto 1fr; }
+  #panel .room label:last-child { grid-template-columns:auto; }
+  #panel .room label:last-child span { display:none; }
+  #props { position:absolute; z-index:1; left:50%; transform:translateX(-50%); width:min(420px, calc(100% - 1.6rem)); bottom:calc(max(.8rem, env(safe-area-inset-bottom)) + 76px); background:var(--panel); border-radius:14px; padding:.8em .9em; }
+
+  /* PC landscape */
+  @media (min-width: 900px) and (orientation: landscape) {
+    #editor.show { display:grid; grid-template-columns:1fr 300px; }
+    #stage { position:relative; inset:auto; background:#08090b; }
+    #panel { background:#16181d; border-left:1px solid rgba(255,255,255,.07); padding:1.6rem 1.4rem; display:flex; flex-direction:column; gap:2rem; overflow-y:auto; }
+    #panel .room, #props { position:static; transform:none; width:auto; background:none; padding:0; border-radius:0; grid-template-columns:none; }
+    #panel .room h2 { display:block; }
+    #panel .room label, #panel .room label:last-child { grid-template-columns:7.2em 1fr; }
+    #panel .room label:last-child span { display:inline; }
+    #panel label { grid-template-columns:7.2em 1fr auto; }
+    #thumbs img { height:72px; }
+    #hint { top:1.2rem; }
+  }
+  @media (prefers-reduced-motion: reduce) { * { transition:none !important; } }
 
   #busy { position:fixed; inset:0; display:none; place-items:center; background:rgba(0,0,0,.75); z-index:10; text-align:center; padding:2em; }
   #busy.show { display:grid; }
@@ -106,29 +133,35 @@
 </section>
 
 <section id="editor" class="screen">
-  <div class="top">
-    <label>Raum abdunkeln <input id="amb" type="range" min="0.15" max="1" step="0.01" value="0.55"></label>
-    <select id="snap" aria-label="Winkelraster der Leuchten" title="Winkelraster: Leuchten folgen der Wand frei oder rasten in Schritten an den Raumachsen ein">
-      <option value="0">Winkel frei</option><option value="90" selected>90°</option><option value="45">45°</option><option value="30">30°</option><option value="15">15°</option><option value="5">5°</option>
-    </select>
-  </div>
-  <div class="bottom">
-    <div id="hint" class="hidden">Tippe auf eine Wand, um die Leuchte zu platzieren.</div>
-    <div id="props" class="hidden">
-      <div class="types" id="types"></div>
-      <label><span>Farbtemperatur</span><input id="kelvin" type="range" min="2200" max="6500" step="100"></label>
-      <label><span>Helligkeit</span><input id="power" type="range" min="0" max="4" step="0.05"></label>
-      <div class="row"><button id="del">Löschen</button><button id="desel">Fertig</button></div>
-    </div>
-    <div class="row">
+  <div id="stage">
+    <div id="hint" class="hidden">Wähle eine Stelle an der Wand für die Leuchte.</div>
+    <div class="strip">
       <div id="thumbs"></div>
-      <button id="add" class="primary">+ Leuchte</button>
+      <button id="add" class="primary">Leuchte setzen</button>
     </div>
   </div>
+  <aside id="panel">
+    <div class="group room">
+      <h2>Raum</h2>
+      <label><span>Abdunkeln</span><input id="amb" type="range" min="0.15" max="1" step="0.01" value="0.55"></label>
+      <label title="Leuchte folgt der Wand frei oder rastet in Schritten an den Raumachsen ein"><span>Ausrichtung</span>
+        <select id="snap" aria-label="Ausrichtung der Leuchte">
+          <option value="0">frei</option><option value="90" selected>90° Raster</option><option value="45">45° Raster</option><option value="30">30° Raster</option><option value="15">15° Raster</option><option value="5">5° Raster</option>
+        </select>
+      </label>
+    </div>
+    <div class="group hidden" id="props">
+      <h2>Leuchte</h2>
+      <div class="types" id="types"></div>
+      <label><span>Farbtemperatur</span><input id="kelvin" type="range" min="2200" max="6500" step="100"><output id="kOut"></output></label>
+      <label><span>Helligkeit</span><input id="power" type="range" min="0" max="4" step="0.05"><output id="pOut"></output></label>
+      <button id="del">Leuchte entfernen</button>
+    </div>
+  </aside>
 </section>
 
 <div id="busy"><div id="busyText">…</div></div>
 
-<script type="module" src="app.js?v=17"></script>
+<script type="module" src="app.js?v=18"></script>
 </body>
 </html>
