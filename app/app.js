@@ -950,7 +950,7 @@ function selectLamp(l) {
 }
 function syncPanel() {
   const l = lamps[0];
-  $('#props').classList.toggle('hidden', !l);
+  $('#props').classList.toggle('hidden', !selected); // inspector only while the lamp is selected; a click on nothing closes it
   $('#add').classList.toggle('hidden', !!l);
   if (!l) return;
   $('#kelvin').value = l.kelvin;
@@ -1004,6 +1004,7 @@ function surfaceAt(x, y) {
 }
 
 let dragging = null;
+$('#stage').addEventListener('pointerdown', (e) => { if (e.target === $('#stage') && !addMode) selectLamp(null); }); // black bars around the photo
 renderer.domElement.addEventListener('pointerdown', (e) => {
   if (flight || current < 0) return;
   if (addMode) {
