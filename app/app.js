@@ -790,13 +790,14 @@ function editorFrame() {
 }
 
 // lamps (meshes + light uniforms) as they sit in photo p
-function setLamps(p) {
+// with q and e (flight): the lamp glides from its spot in p to its spot in q, the same in both renderings, so it never jumps
+function setLamps(p, q, e = 0) {
   const u = lightUniforms;
   u.nL.value = lamps.length;
   lamps.forEach((l, i) => {
-    const def = LAMPS[l.kind], g = l.group, s = snapped(l, p);
-    g.position.copy(s.pos);
-    g.quaternion.copy(s.q);
+    const def = LAMPS[l.kind], g = l.group, s = snapped(l, p), t = q ? snapped(l, q) : s;
+    g.position.lerpVectors(s.pos, t.pos, e);
+    g.quaternion.slerpQuaternions(s.q, t.q, e);
     g.updateMatrixWorld();
     u.lPos.value[i].fromArray(def.emit).applyMatrix4(g.matrixWorld);
     u.lDir.value[i].set(0, def.floor ? 0 : 1, def.floor ? 1 : 0).applyQuaternion(g.quaternion);
@@ -841,7 +842,7 @@ function renderCrossfade() {
   for (const [rt, show, hide] of [[rtA, from, to], [rtB, to, from]]) {
     rt.setSize(bufSize.x, bufSize.y);
     show.mesh.visible = true; hide.mesh.visible = false;
-    setLamps(show); // each view keeps its own lamp spot, so the blend never shows two half-shifted light patches
+    setLamps(from, to, e); // one lamp pose for both renderings: start = its spot in the old photo, end = in the new one
     renderer.setRenderTarget(rt);
     renderer.setClearColor(0x000000, 0);
     renderer.clear();
