@@ -1,10 +1,12 @@
 import * as THREE from 'three';
 
 const $ = (s) => document.querySelector(s);
-const MODEL = 'onnx-community/depth-anything-v2-small';
+// Depth Anything V2 Metric Indoor Small, exported to ONNX (q8) and served from ./models: depth in metres
+const MODEL = 'da2-metric-indoor-small';
+const OPENCV = 'https://docs.opencv.org/4.10.0/opencv.js';
 const MAX_LIGHTS = 8;
 const FLIP_Y = true;        // ponytail: XR camera readback is bottom-up on Chrome/ARCore; flip this if photos come out upside down
-const FALLBACK_VFOV = 62;   // ponytail: assumed phone camera FOV (deg, long side) when there is no WebXR; calibrate per device if needed
+const DEFAULT_F35 = 26;     // ponytail: 35 mm-equivalent focal length of a typical phone main camera, used when EXIF has none
 const FLIGHT_MS = 1400;
 
 // ---------- lamp catalogue ----------
@@ -77,10 +79,10 @@ scene.add(reticle);
 let anchorMarker = null;
 
 // ---------- state ----------
-const photos = [];     // { canvas, w, h, proj:Matrix4, cam:Matrix4, calib:[Vector3], disp, dw, dh, mesh }
+const photos = [];     // { canvas, w, h, proj:Matrix4, cam:Matrix4, calib:[Vector3], depth (m), dw, dh, scale, posed, mesh }
 let anchor = null;     // { pos, normal }
 const lamps = [];      // { kind, kelvin, power, group }
-let selected = null, current = -1, flight = null, addMode = false;
+let selected = null, current = -1, flight = null, addMode = false, uploadMode = false;
 
 // ---------- start ----------
 const hasXR = navigator.xr && await navigator.xr.isSessionSupported('immersive-ar').catch(() => false);
@@ -88,6 +90,19 @@ $('#mode').textContent = hasXR
   ? 'WebXR verfügbar: volles Tracking mit Tiefenkalibrierung.'
   : 'Kein WebXR (z. B. iOS Safari): Kamera-Modus mit Gyroskop, Position wird nicht getrackt.';
 $('#go').onclick = () => (hasXR ? startXR() : startFallback()).catch((e) => alert(e.message));
+$('#uploadStart').onchange = async (e) => {
+  uploadMode = true;
+  loadEstimator();
+  busy('Fotos werden gelesen …');
+  for (const f of e.target.files) {
+    const img = await createImageBitmap(f); // applies EXIF orientation
+    const s = Math.min(1, 1920 / Math.max(img.width, img.height));
+    const c = Object.assign(document.createElement('canvas'), { width: Math.round(img.width * s), height: Math.round(img.height * s) });
+    c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+    addPhoto(c, projFromF35(c.width, c.height, (await exifF35(f)) ?? DEFAULT_F35), new THREE.Matrix4(), []);
+  }
+  finishCapture().catch((err) => { busy(null); alert(err.message); });
+};
 
 function show(id) {
   document.querySelectorAll('.screen').forEach((s) => s.classList.toggle('show', s.id === id));
@@ -97,9 +112,12 @@ const busy = (txt) => { $('#busy').classList.toggle('show', !!txt); $('#busyText
 let estimatorP = null;
 function loadEstimator() {
   return (estimatorP ??= (async () => {
-    const { pipeline } = await import('transformers');
+    const { pipeline, env } = await import('transformers');
+    env.allowLocalModels = true;
+    env.allowRemoteModels = false;
+    env.localModelPath = new URL('./models/', import.meta.url).href;
     if (navigator.gpu) {
-      try { return await pipeline('depth-estimation', MODEL, { device: 'webgpu', dtype: 'fp16' }); }
+      try { return await pipeline('depth-estimation', MODEL, { device: 'webgpu', dtype: 'q8' }); }
       catch (e) { console.warn('WebGPU failed, using WASM', e); }
     }
     return pipeline('depth-estimation', MODEL, { device: 'wasm', dtype: 'q8' });
@@ -108,9 +126,9 @@ function loadEstimator() {
 
 function updateArUi() {
   $('#shutter').textContent = photos.length;
-  $('#shutter').disabled = !anchor;
+  $('#shutter').disabled = hasXR && !anchor;
   $('#done').disabled = !photos.length;
-  $('#status').textContent = !anchor
+  $('#status').textContent = hasXR && !anchor
     ? 'Ziele auf die Wand (oder den Boden davor) und setze den Anker.'
     : `Anker gesetzt. Fotos aus mehreren Blickwinkeln machen (${photos.length}).`;
 }
@@ -200,10 +218,30 @@ function onOrient(e) {
     .multiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), -so));
 }
 
-function fallbackProj(w, h) {
-  const aspect = w / h, vfov = aspect < 1 ? FALLBACK_VFOV : 2 * Math.atan(Math.tan(FALLBACK_VFOV * Math.PI / 360) / aspect) * 180 / Math.PI;
-  const c = new THREE.PerspectiveCamera(vfov, aspect, 0.01, 100);
-  return c.projectionMatrix.clone();
+// 35 mm-equivalent focal length is defined on the 43.27 mm full-frame diagonal
+function projFromF35(w, h, f35) {
+  const fpx = f35 * Math.hypot(w, h) / 43.27;
+  return new THREE.PerspectiveCamera(2 * Math.atan(h / 2 / fpx) * 180 / Math.PI, w / h, 0.01, 100).projectionMatrix.clone();
+}
+
+// FocalLengthIn35mmFilm (0xA405) from a JPEG's EXIF block, or null
+async function exifF35(file) {
+  const v = new DataView(await file.slice(0, 256 * 1024).arrayBuffer());
+  if (v.byteLength < 4 || v.getUint16(0) !== 0xffd8) return null;
+  for (let o = 2; o + 10 < v.byteLength;) {
+    const m = v.getUint16(o), len = v.getUint16(o + 2);
+    if (m === 0xffe1 && v.getUint32(o + 4) === 0x45786966) {
+      const t = o + 10, le = v.getUint16(t) === 0x4949;
+      const u16 = (q) => v.getUint16(t + q, le), u32 = (q) => v.getUint32(t + q, le);
+      const find = (ifd, tag) => { for (let i = 0, n = u16(ifd); i < n; i++) if (u16(ifd + 2 + i * 12) === tag) return ifd + 2 + i * 12; return null; };
+      const ex = find(u32(4), 0x8769);
+      const e = ex != null && find(u32(ex + 8), 0xa405);
+      return e ? u16(e + 8) || null : null;
+    }
+    if ((m & 0xff00) !== 0xff00) break;
+    o += 2 + len;
+  }
+  return null;
 }
 const fallbackCam = () => new THREE.Matrix4().makeRotationFromQuaternion(orientQ);
 
@@ -216,29 +254,15 @@ async function startFallback() {
     await video.play();
     video.classList.remove('hidden');
   } catch (e) { console.warn('no camera', e); }
-  $('#uploadWrap').classList.remove('hidden');
+  $('#anchor').classList.add('hidden'); // metric depth model: no anchor needed without hit-test
   show('ar');
   loadEstimator();
   updateArUi();
-  $('#anchor').onclick = () => {
-    const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(orientQ);
-    anchor = { pos: fwd.clone().multiplyScalar(2), normal: fwd.clone().negate() }; // ponytail: no hit-test here, assume wall 2 m ahead
-    updateArUi();
-  };
   $('#shutter').onclick = () => {
     if (!video.videoWidth) return;
     const c = Object.assign(document.createElement('canvas'), { width: video.videoWidth, height: video.videoHeight });
     c.getContext('2d').drawImage(video, 0, 0);
-    addPhoto(c, fallbackProj(c.width, c.height), fallbackCam(), []);
-  };
-  $('#upload').onchange = async (e) => {
-    for (const f of e.target.files) {
-      const img = await createImageBitmap(f);
-      const c = Object.assign(document.createElement('canvas'), { width: img.width, height: img.height });
-      c.getContext('2d').drawImage(img, 0, 0);
-      if (!anchor) $('#anchor').onclick();
-      addPhoto(c, fallbackProj(c.width, c.height), fallbackCam(), []);
-    }
+    addPhoto(c, projFromF35(c.width, c.height, DEFAULT_F35), fallbackCam(), []);
   };
   $('#done').onclick = () => {
     video.srcObject?.getTracks().forEach((t) => t.stop());
@@ -248,7 +272,7 @@ async function startFallback() {
 }
 
 function addPhoto(canvas, proj, cam, calib) {
-  photos.push({ canvas, w: canvas.width, h: canvas.height, proj, cam, calib });
+  photos.push({ canvas, w: canvas.width, h: canvas.height, proj, cam, calib, scale: 1, posed: !uploadMode });
   updateArUi();
 }
 
@@ -267,24 +291,22 @@ async function finishCapture() {
     const url = URL.createObjectURL(await new Promise((r) => small.toBlob(r, 'image/jpeg', 0.9)));
     const { predicted_depth: d } = await est(url);
     URL.revokeObjectURL(url);
-    const [dh, dw] = d.dims.slice(-2);
-    let max = 0;
-    for (const v of d.data) max = Math.max(max, v);
-    p.disp = Float32Array.from(d.data, (v) => Math.max(v / max, 0.02));
-    p.dw = dw; p.dh = dh;
-    blur(p.disp, dw, dh, 3);
+    [p.dh, p.dw] = d.dims.slice(-2);
+    p.depth = Float32Array.from(d.data);
+    blur(p.depth, p.dw, p.dh, 3);
+  }
+  if (anchor) photos.forEach(calibrate);
+  if (uploadMode && photos.length > 1) {
+    busy('Kamerapositionen werden berechnet …');
+    await registerPhotos();
   }
   busy('Szene wird aufgebaut …');
-  photos.forEach(calibrate);
-  const as = photos.filter((p) => p.fit).map((p) => p.fit.a).sort((a, b) => a - b); // ponytail: photos without visible calibration points borrow the median scale
-  const medA = as.length ? as[as.length >> 1] : 0.8;
   for (const p of photos) {
-    p.fit ??= { a: medA, b: 0 };
     p.mesh = buildPhotoMesh(p);
     p.mesh.visible = false;
     scene.add(p.mesh);
   }
-  if (isWall(anchor.normal)) addLamp('halo', anchor.pos, anchor.normal); // floor anchor only calibrates scale
+  if (anchor && isWall(anchor.normal)) addLamp('halo', anchor.pos, anchor.normal); // floor anchor only calibrates scale
   else $('#add').onclick();
   selectLamp(null);
   buildThumbs();
@@ -307,29 +329,114 @@ function blur(a, w, h, r) {
   }
 }
 
-function sampleDisp(p, u, v) { // u,v in [0,1], v=0 top
+const median = (a) => a.slice().sort((x, y) => x - y)[a.length >> 1];
+const depthAt = (p, u, v) => { // u,v in [0,1], v=0 top; metres incl. per-photo scale
   const x = Math.min(p.dw - 1, Math.max(0, Math.round(u * (p.dw - 1))));
   const y = Math.min(p.dh - 1, Math.max(0, Math.round(v * (p.dh - 1))));
-  return p.disp[y * p.dw + x];
-}
+  return p.depth[y * p.dw + x] * p.scale;
+};
 
-// Depth Anything gives relative disparity d. Model metric depth as 1/z = a*d + b,
-// fitted from known metric points (anchor + centre hit-test of this photo).
+// The model already outputs metres; in AR, nudge each photo's scale to the tracked anchor + centre hit.
 function calibrate(p) {
-  const view = p.cam.clone().invert(), pairs = [];
+  const view = p.cam.clone().invert(), ratios = [];
   for (const w of [anchor.pos, ...p.calib]) {
     const c = w.clone().applyMatrix4(view);
     if (c.z > -0.05) continue;
     const n = c.clone().applyMatrix4(p.proj);
     if (Math.abs(n.x) > 1 || Math.abs(n.y) > 1) continue;
-    pairs.push([sampleDisp(p, (n.x + 1) / 2, (1 - n.y) / 2), -c.z]);
+    ratios.push(-c.z / depthAt(p, (n.x + 1) / 2, (1 - n.y) / 2));
   }
-  if (pairs.length >= 2 && Math.abs(pairs[0][0] - pairs[1][0]) > 0.05) {
-    const [[d1, z1], [d2, z2]] = pairs;
-    const a = (1 / z1 - 1 / z2) / (d1 - d2), b = 1 / z1 - a * d1;
-    if (a > 0 && a * 0.02 + b > 0.05) return (p.fit = { a, b });
+  if (ratios.length) p.scale = THREE.MathUtils.clamp(median(ratios), 0.5, 2); // ponytail: clamp guards against a hit on the wrong surface
+}
+
+// ---------- upload mode: camera poses from feature matches (ORB + PnP, OpenCV.js) ----------
+let cvP = null;
+function loadCV() {
+  return (cvP ??= new Promise((res, rej) => {
+    const s = Object.assign(document.createElement('script'), { src: OPENCV, async: true, onerror: rej });
+    // cv is an Emscripten module with its own .then that resolves to itself: never await/resolve it directly
+    s.onload = () => {
+      const cv = window.cv;
+      const done = () => { delete cv.then; res({ cv }); };
+      if (cv.Mat) done(); else cv.onRuntimeInitialized = done;
+    };
+    document.head.appendChild(s);
+  }));
+}
+
+const MATCH_PX = 960;
+function features(cv, p) {
+  const s = MATCH_PX / Math.max(p.w, p.h), w = Math.round(p.w * s), h = Math.round(p.h * s);
+  const c = Object.assign(document.createElement('canvas'), { width: w, height: h });
+  c.getContext('2d').drawImage(p.canvas, 0, 0, w, h);
+  const rgba = cv.matFromImageData(c.getContext('2d').getImageData(0, 0, w, h)), gray = new cv.Mat();
+  cv.cvtColor(rgba, gray, cv.COLOR_RGBA2GRAY);
+  const orb = new cv.ORB(3000), kp = new cv.KeyPointVector(), desc = new cv.Mat(), none = new cv.Mat();
+  orb.detectAndCompute(gray, none, kp, desc);
+  const pts = Array.from({ length: kp.size() }, (_, i) => kp.get(i).pt);
+  [rgba, gray, orb, kp, none].forEach((m) => m.delete());
+  return { w, h, pts, desc, fx: p.proj.elements[0] * w / 2, fy: p.proj.elements[5] * h / 2 };
+}
+
+// pose of photo b from 3D points of an already posed photo a; returns { inliers, cam, ratios }
+function solvePose(cv, a, fa, b, fb) {
+  const bf = new cv.BFMatcher(cv.NORM_HAMMING), knn = new cv.DMatchVectorVector();
+  bf.knnMatch(fa.desc, fb.desc, knn, 2);
+  const obj = [], img = [];
+  for (let i = 0; i < knn.size(); i++) {
+    const m = knn.get(i);
+    if (m.size() < 2 || m.get(0).distance > 0.75 * m.get(1).distance) continue;
+    const pa = fa.pts[m.get(0).queryIdx], pb = fb.pts[m.get(0).trainIdx];
+    const z = depthAt(a, pa.x / fa.w, pa.y / fa.h);
+    if (!(z > 0.1 && z < 15)) continue;
+    const v = new THREE.Vector3((pa.x - fa.w / 2) / fa.fx * z, -(pa.y - fa.h / 2) / fa.fy * z, -z).applyMatrix4(a.cam);
+    obj.push(v.x, v.y, v.z); img.push(pb.x, pb.y);
   }
-  if (pairs.length) p.fit = { a: pairs.reduce((s, [d, z]) => s + 1 / (z * d), 0) / pairs.length, b: 0 };
+  bf.delete(); knn.delete();
+  if (img.length < 2 * 12) return { inliers: 0 };
+  const O = cv.matFromArray(obj.length / 3, 3, cv.CV_64F, obj), I = cv.matFromArray(img.length / 2, 2, cv.CV_64F, img);
+  const K = cv.matFromArray(3, 3, cv.CV_64F, [fb.fx, 0, fb.w / 2, 0, fb.fy, fb.h / 2, 0, 0, 1]);
+  const dist = cv.Mat.zeros(4, 1, cv.CV_64F), rvec = new cv.Mat(), tvec = new cv.Mat(), inl = new cv.Mat(), R = new cv.Mat();
+  const ok = cv.solvePnPRansac(O, I, K, dist, rvec, tvec, false, 300, 6, 0.99, inl);
+  let res = { inliers: 0 };
+  if (ok && inl.rows >= 20) {
+    cv.Rodrigues(rvec, R);
+    const r = R.data64F, t = tvec.data64F;
+    // OpenCV camera (x right, y down, z forward) -> three camera (y up, z backward)
+    const view = new THREE.Matrix4().set(r[0], r[1], r[2], t[0], -r[3], -r[4], -r[5], -t[1], -r[6], -r[7], -r[8], -t[2], 0, 0, 0, 1);
+    const ratios = [];
+    for (let k = 0; k < inl.rows; k++) {
+      const i = inl.data32S[k], c = new THREE.Vector3(obj[3 * i], obj[3 * i + 1], obj[3 * i + 2]).applyMatrix4(view);
+      ratios.push(-c.z / depthAt(b, img[2 * i] / fb.w, img[2 * i + 1] / fb.h));
+    }
+    res = { inliers: inl.rows, cam: view.invert(), ratios };
+  }
+  [O, I, K, dist, rvec, tvec, inl, R].forEach((m) => m.delete());
+  return res;
+}
+
+// photo 0 defines the world; every other photo is located against the posed photo it shares most matches with
+async function registerPhotos() {
+  const { cv } = await loadCV();
+  const f = photos.map((p) => features(cv, p));
+  photos[0].posed = true;
+  for (let pass = 0; pass < 2; pass++) { // second pass picks up photos that only overlap with later ones
+    for (const [i, b] of photos.entries()) {
+      if (b.posed) continue;
+      let best = { inliers: 0 };
+      for (const [j, a] of photos.entries()) {
+        if (!a.posed) continue;
+        const r = solvePose(cv, a, f[j], b, f[i]);
+        if (r.inliers > best.inliers) best = r;
+      }
+      if (!best.cam) continue;
+      b.cam = best.cam; b.posed = true;
+      b.scale *= THREE.MathUtils.clamp(median(best.ratios), 0.5, 2); // make this photo's depth agree with the shared world scale
+    }
+  }
+  f.forEach((x) => x.desc.delete());
+  const lost = photos.filter((p) => !p.posed).length;
+  if (lost) console.warn(lost, 'photo(s) could not be located; they share photo 0 pose');
 }
 
 const lightUniforms = {
@@ -368,8 +475,7 @@ function buildPhotoMesh(p) {
   const invP = p.proj.clone().invert(), v = new THREE.Vector3();
   for (let j = 0, k = 0; j <= gh; j++) for (let i = 0; i <= gw; i++, k++) {
     const u = i / gw, t = j / gh; // t = 0 bottom
-    const d = sampleDisp(p, u, 1 - t);
-    const z = THREE.MathUtils.clamp(1 / (p.fit.a * d + p.fit.b), 0.1, 20);
+    const z = THREE.MathUtils.clamp(depthAt(p, u, 1 - t), 0.1, 20);
     v.set(u * 2 - 1, t * 2 - 1, 0.5).applyMatrix4(invP);
     v.multiplyScalar(z / -v.z).applyMatrix4(p.cam);
     pos.set([v.x, v.y, v.z], k * 3);

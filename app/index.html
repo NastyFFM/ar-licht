@@ -63,7 +63,11 @@
   <h1>Licht, das<br>zum Raum passt.</h1>
   <div class="bar"></div>
   <p>1. Starte AR und setze einen Anker an die Wand.<br>2. Mach ein paar Fotos aus verschiedenen Blickwinkeln.<br>3. Platziere und konfiguriere Leuchten bequem in den Fotos – vom Sofa aus.</p>
-  <button id="go" class="primary">AR starten</button>
+  <div class="row">
+    <button id="go" class="primary">AR starten</button>
+    <button onclick="this.nextElementSibling.click()">Fotos hochladen</button><input id="uploadStart" type="file" accept="image/*" multiple class="hidden">
+  </div>
+  <p class="hint">Ohne AR: 1–6 Fotos desselben Raums hochladen. Die KI schätzt Tiefe in Metern, Kamerawinkel kommen aus den EXIF-Daten, die Positionen zwischen den Fotos aus übereinstimmenden Bildpunkten.</p>
   <p class="hint" id="mode"></p>
 </section>
 
@@ -75,7 +79,6 @@
     <button id="anchor">Anker setzen</button>
     <button id="shutter" disabled>0</button>
     <button id="done" class="primary" disabled>Fertig</button>
-    <label id="uploadWrap" class="hidden"><button onclick="this.nextElementSibling.click()">Foto hochladen</button><input id="upload" type="file" accept="image/*" multiple class="hidden"></label>
   </div>
 </section>
 
