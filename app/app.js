@@ -691,31 +691,37 @@ const SNAP_MAX = 0.4; // m; a surface this much *in front* of the lamp is an occ
 function snapped(l, p) {
   let s = l.snap.get(p);
   if (s) return s;
-  const o = new THREE.Vector3().setFromMatrixPosition(p.cam), dist = l.pos.distanceTo(o);
+  const o = new THREE.Vector3().setFromMatrixPosition(p.cam);
   let dir = l.pos.clone().sub(o).normalize();
   // pose estimates are a few cm / degrees off; the wall around the lamp is flat, so map the lamp's pixel
-  // through a local homography of that wall patch instead: it lands at the same spot next to the poster etc.
-  const uv = l.src && p !== l.src && mapPixel(l.src, p, l.uv);
+  // through a homography of matches on that wall plane instead: it lands at the same spot next to the poster etc.
+  const uv = l.src && p !== l.src && mapPixel(l, p);
   if (uv) dir = new THREE.Vector3(uv.x * 2 - 1, 1 - uv.y * 2, 0.5).applyMatrix4(p.proj.clone().invert()).applyMatrix4(p.cam).sub(o).normalize();
+  // expected distance: where this ray meets the lamp's wall plane (not l.pos, which lies on a different ray)
+  const den = dir.dot(l.n), t = Math.abs(den) > 0.05 ? l.pos.clone().sub(o).dot(l.n) / den : -1;
+  const dist = t > 0 ? t : l.pos.distanceTo(o), expect = o.clone().addScaledVector(dir, dist);
   const hit = new THREE.Raycaster(o, dir).intersectObject(p.mesh)[0];
   const obj = new THREE.Object3D();
-  // surface behind the lamp: always snap (a floating lamp is never right); in front: only within SNAP_MAX
+  // surface behind the expected spot: always snap (a floating lamp is never right); in front: only within SNAP_MAX
   // only the distance comes from this photo; the orientation stays the one from the photo the lamp was placed in,
   // since normals from a grazing view (wall seen at a steep angle) are unreliable and tip the lamp toward the camera
-  orient(obj, hit && hit.distance - dist > -SNAP_MAX ? hit.point : l.pos, l.n);
+  orient(obj, hit && hit.distance - dist > -SNAP_MAX ? hit.point : expect, l.n);
   l.snap.set(p, (s = { pos: obj.position.clone(), q: obj.quaternion.clone() }));
   return s;
 }
 // src/uv: the photo and normalized pixel (v from top) where the lamp was put, for mapping it into the other photos
 function moveLamp(l, pos, n, src = null, uv = null) { Object.assign(l, { pos: pos.clone(), n: n.clone(), src, uv }); l.snap.clear(); }
 
-// pixel of photo a -> pixel of photo b via a homography fitted to matches near that pixel and at a similar depth
-function mapPixel(a, b, uv) {
-  const cv = cvLib, fa = a.feat, fb = b.feat;
+// lamp pixel in its photo a -> pixel of photo b via a homography fitted to matches near that pixel that lie on
+// the lamp's wall plane (a homography is only exact for one plane; a leaning frame or its reflections would skew it)
+const PLANE_TOL = 0.05; // m
+function mapPixel(l, b) {
+  const a = l.src, uv = l.uv, cv = cvLib, fa = a.feat, fb = b.feat;
   if (!cv || !fa || !fb || !b.posed) return null;
   a.pairs ??= new Map();
   let pr = a.pairs.get(b);
   if (!pr) {
+    const invP = a.proj.clone().invert();
     const bf = new cv.BFMatcher(cv.NORM_HAMMING), knn = new cv.DMatchVectorVector();
     bf.knnMatch(fa.desc, fb.desc, knn, 2);
     pr = [];
@@ -723,16 +729,19 @@ function mapPixel(a, b, uv) {
       const m = knn.get(i);
       if (m.size() < 2 || m.get(0).distance > 0.75 * m.get(1).distance) continue;
       const pa = fa.pts[m.get(0).queryIdx], pb = fb.pts[m.get(0).trainIdx];
-      pr.push([pa.x, pa.y, pb.x, pb.y, depthAt(a, pa.x / fa.w, pa.y / fa.h)]);
+      const P = new THREE.Vector3((pa.x / fa.w) * 2 - 1, 1 - (pa.y / fa.h) * 2, 0.5).applyMatrix4(invP);
+      P.multiplyScalar(depthAt(a, pa.x / fa.w, pa.y / fa.h) / -P.z).applyMatrix4(a.cam);
+      pr.push([pa.x, pa.y, pb.x, pb.y, P]);
     }
     bf.delete(); knn.delete();
     a.pairs.set(b, pr);
   }
-  const cx = uv.x * fa.w, cy = uv.y * fa.h, z = depthAt(a, uv.x, uv.y);
+  const cx = uv.x * fa.w, cy = uv.y * fa.h;
+  const onWall = pr.filter((m) => Math.abs(m[4].clone().sub(l.pos).dot(l.n)) < PLANE_TOL);
   let sel = [];
   for (const R of [0.15, 0.25, 0.4]) {
     const r2 = (R * Math.max(fa.w, fa.h)) ** 2;
-    sel = pr.filter((m) => (m[0] - cx) ** 2 + (m[1] - cy) ** 2 < r2 && Math.abs(m[4] - z) < 0.2 * z);
+    sel = onWall.filter((m) => (m[0] - cx) ** 2 + (m[1] - cy) ** 2 < r2);
     if (sel.length >= 15) break;
   }
   if (sel.length < 15) return null;
