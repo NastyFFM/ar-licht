@@ -808,18 +808,25 @@ function setLamps(p) {
 }
 
 // Flight: render the old and the new photo separately, then blend per pixel.
-// Where both have content it is a plain crossfade; where only one does, it fades against black
-// (old one out in the second half, new one in during the first), so nothing pops at the end.
+// Where both have content it is a plain crossfade; where only one does, that one shows at full strength right away
+// instead of fading against black. A blurred coverage of the other photo turns the seam between the two cases
+// into a soft ramp; black is left only where neither photo has anything.
 const rtA = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, samples: 4 }), rtB = rtA.clone();
 const blendScene = new THREE.Scene();
 const blendQuad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), new THREE.ShaderMaterial({
-  uniforms: { a: { value: rtA.texture }, b: { value: rtB.texture }, f: { value: 0 } },
+  uniforms: { a: { value: rtA.texture }, b: { value: rtB.texture }, f: { value: 0 }, stepUv: { value: new THREE.Vector2() } },
   vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0., 1.); }',
-  fragmentShader: `uniform sampler2D a, b; uniform float f; varying vec2 vUv;
+  fragmentShader: `uniform sampler2D a, b; uniform float f; uniform vec2 stepUv; varying vec2 vUv;
 void main(){
   vec4 A = texture2D(a, vUv), B = texture2D(b, vUv);
-  float wa = (1. - f) * A.a, wb = f * B.a;
-  gl_FragColor = vec4((A.rgb * wa + B.rgb * wb) / max(wa + wb, .5), 1.);
+  float ca = 0., cb = 0.; // soft coverage: 7x7 box over a few % of the screen
+  for (int x = -3; x <= 3; x++) for (int y = -3; y <= 3; y++) {
+    vec2 o = vUv + vec2(x, y) * stepUv;
+    ca += texture2D(a, o).a; cb += texture2D(b, o).a;
+  }
+  ca /= 49.; cb /= 49.;
+  float wa = A.a * mix(1., 1. - f, cb), wb = B.a * mix(1., f, ca);
+  gl_FragColor = vec4((A.rgb * wa + B.rgb * wb) / max(wa + wb, 1e-3), 1.);
   #include <colorspace_fragment>
 }`,
   depthTest: false, depthWrite: false,
@@ -843,6 +850,7 @@ function renderCrossfade() {
   renderer.setRenderTarget(null);
   from.mesh.visible = to.mesh.visible = true;
   blendQuad.material.uniforms.f.value = THREE.MathUtils.smoothstep(e, 0.1, 0.9);
+  blendQuad.material.uniforms.stepUv.value.set(1 / bufSize.x, 1 / bufSize.y).multiplyScalar(0.03 * bufSize.y / 3); // seam ramp ≈ 6 % of the height
   renderer.render(blendScene, camera);
 }
 
