@@ -739,8 +739,13 @@ function fitCanvas(p) {
 addEventListener('resize', () => current >= 0 && fitCanvas(photos[current]));
 
 function goTo(i, animate = true) {
-  if (i === current || flight) return;
-  const from = photos[current], to = photos[i];
+  if ((i === current && !free) || flight) return;
+  let from = photos[current], f0 = 0;
+  const to = photos[i];
+  if (free) { // leave the orbit from where the camera is, keeping its current photo mix so nothing pops
+    if (free.b === to) { from = free.a; f0 = free.f; } else if (free.a === to) { from = free.b; f0 = 1 - free.f; } else from = free.a;
+    free = null;
+  }
   fitCanvas(to);
   photos.forEach((p) => (p.mesh.visible = p === from || p === to));
   if (!animate || !from) {
@@ -748,7 +753,9 @@ function goTo(i, animate = true) {
     camera.position.copy(pos); camera.quaternion.copy(q); setProjection(to.proj);
     to.mesh.visible = true;
   } else {
-    flight = { from, to, a: poseOf(from), b: poseOf(to), t0: performance.now(), e: 0 };
+    const fromPhoto = f0 === 0 && camera.position.distanceTo(poseOf(from).pos) < 1e-4;
+    flight = { from, to, f0, pull: fromPhoto ? 0.5 : 0, a: { pos: camera.position.clone(), q: camera.quaternion.clone() },
+      pa: camera.projectionMatrix.clone(), b: poseOf(to), t0: performance.now(), e: 0 };
   }
   current = i;
   document.querySelectorAll('#thumbs img').forEach((img, k) => img.classList.toggle('on', k === i));
@@ -756,14 +763,14 @@ function goTo(i, animate = true) {
 
 function updateFlight() {
   if (!flight) return;
-  const { from, to, a, b } = flight;
+  const { from, to, a, b, pa, pull } = flight;
   const t = Math.min(1, (performance.now() - flight.t0) / FLIGHT_MS);
   const e = t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
   camera.quaternion.slerpQuaternions(a.q, b.q, e);
   camera.position.lerpVectors(a.pos, b.pos, e)
-    .add(new THREE.Vector3(0, 0, 0.5 * Math.sin(Math.PI * e)).applyQuaternion(camera.quaternion)); // pull back mid-flight for a sense of space
+    .add(new THREE.Vector3(0, 0, pull * Math.sin(Math.PI * e)).applyQuaternion(camera.quaternion)); // pull back mid-flight for a sense of space
   const m = new THREE.Matrix4();
-  for (let k = 0; k < 16; k++) m.elements[k] = THREE.MathUtils.lerp(from.proj.elements[k], to.proj.elements[k], e);
+  for (let k = 0; k < 16; k++) m.elements[k] = THREE.MathUtils.lerp(pa.elements[k], to.proj.elements[k], e);
   setProjection(m);
   flight.e = e;
   if (t === 1) { from.mesh.visible = false; flight = null; }
@@ -784,7 +791,11 @@ function buildThumbs() {
 function editorFrame() {
   updateFlight();
   camera.updateMatrixWorld();
-  if (flight) return renderCrossfade();
+  if (flight) {
+    const { from, to, f0, e } = flight;
+    return renderBlend(from, to, f0 + (1 - f0) * THREE.MathUtils.smoothstep(e, 0.1, 0.9), f0 + (1 - f0) * e);
+  }
+  if (free) return renderBlend(free.a, free.b, free.f, free.f);
   setLamps(photos[current]);
   renderer.render(scene, camera);
 }
@@ -836,21 +847,21 @@ blendQuad.frustumCulled = false;
 blendScene.add(blendQuad);
 const bufSize = new THREE.Vector2();
 
-function renderCrossfade() {
-  const { from, to, e } = flight;
+// photo `to` weighs f in the mix; the lamp sits lampT of the way from its spot in `from` to its spot in `to`
+function renderBlend(from, to, f, lampT) {
   renderer.getDrawingBufferSize(bufSize);
-  for (const [rt, show, hide] of [[rtA, from, to], [rtB, to, from]]) {
+  for (const [rt, show] of [[rtA, from], [rtB, to]]) {
     rt.setSize(bufSize.x, bufSize.y);
-    show.mesh.visible = true; hide.mesh.visible = false;
-    setLamps(from, to, e); // one lamp pose for both renderings: start = its spot in the old photo, end = in the new one
+    photos.forEach((p) => (p.mesh.visible = p === show));
+    setLamps(from, to, lampT); // one lamp pose for both renderings, so it never shows twice or jumps
     renderer.setRenderTarget(rt);
     renderer.setClearColor(0x000000, 0);
     renderer.clear();
     renderer.render(scene, camera);
   }
   renderer.setRenderTarget(null);
-  from.mesh.visible = to.mesh.visible = true;
-  blendQuad.material.uniforms.f.value = THREE.MathUtils.smoothstep(e, 0.1, 0.9);
+  photos.forEach((p) => (p.mesh.visible = p === from || p === to));
+  blendQuad.material.uniforms.f.value = f;
   blendQuad.material.uniforms.stepUv.value.set(1 / bufSize.x, 1 / bufSize.y).multiplyScalar(0.03 * bufSize.y / 3); // seam ramp ≈ 6 % of the height
   renderer.render(blendScene, camera);
 }
@@ -1008,6 +1019,7 @@ $('#closeProps').onclick = () => selectLamp(null);
 $('#del').onclick = () => { lamps.splice(0).forEach((l) => l.group.removeFromParent()); selectLamp(null); };
 let pendingKind = 'halo';
 $('#add').onclick = () => {
+  if (free) snapToNearest();
   addMode = !addMode;
   if (!addMode && lamps[0]) pendingKind = lamps[0].kind;
   $('#hint').textContent = LAMPS[pendingKind].floor ? 'Wähle eine Stelle am Boden für die Stehleuchte.' : 'Wähle eine Stelle an der Wand für die Leuchte.';
@@ -1043,10 +1055,50 @@ function surfaceAt(x, y) {
   return { p: hit.point, n, uv: { x: hit.uv.x, y: 1 - hit.uv.y } };
 }
 
+// ---------- editor: free orbit ----------
+// Drag on empty space turns the camera around the lamp. The view mixes the two photos whose cameras are closest
+// to it (the same blend as a flight), so the lamp stays put while the room comes from the best-fitting photos.
+// With "Einrasten" on, letting go flies to the nearest photo; off, the camera stays where it was left.
+let free = null, orbit = null; // free: { a, b, f } photo mix of an off-photo view; orbit: active drag
+function photoMix() {
+  const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion);
+  // ponytail: two-photo mix; when a third photo overtakes the second the mix pops a bit, blend 3 if that shows
+  const d = photos.map((p) => {
+    const { pos, q } = poseOf(p);
+    return { p, d: pos.distanceTo(camera.position) + 1.5 * fwd.angleTo(new THREE.Vector3(0, 0, -1).applyQuaternion(q)) };
+  }).sort((x, y) => x.d - y.d);
+  if (d.length < 2) return { a: d[0].p, b: d[0].p, f: 0 };
+  return { a: d[0].p, b: d[1].p, f: d[0].d / Math.max(d[0].d + d[1].d, 1e-6) };
+}
+function orbitPivot() {
+  const l = selected || lamps[0];
+  if (l) return l.group.position.clone();
+  const hit = rayAt(...(() => { const r = renderer.domElement.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; })())
+    .intersectObject(photos[current].mesh)[0];
+  return hit ? hit.point : camera.position.clone().add(new THREE.Vector3(0, 0, -3).applyQuaternion(camera.quaternion));
+}
+function orbitBy(dx, dy) {
+  const { pivot } = orbit, W = renderer.domElement.clientWidth;
+  const yaw = new THREE.Quaternion().setFromAxisAngle(UP, -dx / W * Math.PI / 2);
+  const right = new THREE.Vector3(1, 0, 0).applyQuaternion(camera.quaternion);
+  let pitch = new THREE.Quaternion().setFromAxisAngle(right, -dy / W * Math.PI / 2);
+  const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion).applyQuaternion(pitch);
+  if (Math.abs(fwd.dot(UP)) > 0.9) pitch = new THREE.Quaternion(); // no flipping over the top
+  const rot = yaw.multiply(pitch);
+  camera.position.sub(pivot).applyQuaternion(rot).add(pivot);
+  camera.quaternion.premultiply(rot);
+  free = photoMix();
+  const m = new THREE.Matrix4();
+  for (let k = 0; k < 16; k++) m.elements[k] = THREE.MathUtils.lerp(free.a.proj.elements[k], free.b.proj.elements[k], free.f);
+  setProjection(m);
+}
+function snapToNearest() { if (free) goTo(photos.indexOf(free.f > 0.5 ? free.b : free.a)); }
+
 let dragging = null;
 $('#stage').addEventListener('pointerdown', (e) => { if (e.target === $('#stage') && !addMode) selectLamp(null); }); // black bars around the photo
 renderer.domElement.addEventListener('pointerdown', (e) => {
   if (flight || current < 0) return;
+  if (addMode && free) return snapToNearest(); // placing works on a photo, not between two
   if (addMode) {
     const s = surfaceAt(e.clientX, e.clientY), floor = LAMPS[pendingKind].floor;
     if (!s || (floor ? !isFloor(s.n) : !isWall(s.n))) return; // floor lamps on the floor, wall lamps on walls
@@ -1062,12 +1114,25 @@ renderer.domElement.addEventListener('pointerdown', (e) => {
   }
   const hit = rayAt(e.clientX, e.clientY).intersectObjects(lamps.map((l) => l.group), true)[0];
   const l = hit && lamps.find((l) => l.group.getObjectById(hit.object.id));
-  selectLamp(l || null);
-  if (l) { dragging = l; renderer.domElement.setPointerCapture(e.pointerId); }
+  renderer.domElement.setPointerCapture(e.pointerId);
+  if (l && free) { selectLamp(l); return snapToNearest(); } // dragging the lamp works on a photo, not between two
+  if (l) { selectLamp(l); dragging = l; return; }
+  orbit = { x: e.clientX, y: e.clientY, moved: false, pivot: orbitPivot() };
 });
 renderer.domElement.addEventListener('pointermove', (e) => {
+  if (orbit) {
+    const dx = e.clientX - orbit.x, dy = e.clientY - orbit.y;
+    if (!orbit.moved && Math.hypot(dx, dy) < 5) return;
+    orbit.moved = true; orbit.x = e.clientX; orbit.y = e.clientY;
+    return orbitBy(dx, dy);
+  }
   if (!dragging) return;
   const s = surfaceAt(e.clientX, e.clientY), floor = LAMPS[dragging.kind].floor;
   if (s && (!floor || isFloor(s.n))) moveLamp(dragging, s.p, floor ? UP : s.n, photos[current], s.uv);
 });
-renderer.domElement.addEventListener('pointerup', () => (dragging = null));
+renderer.domElement.addEventListener('pointerup', () => {
+  if (orbit && !orbit.moved) selectLamp(null); // a click on nothing closes the inspector
+  if (orbit?.moved && $('#snapView').checked) snapToNearest();
+  else if (orbit?.moved && free) document.querySelectorAll('#thumbs img').forEach((img, k) => img.classList.toggle('on', photos[k] === (free.f > 0.5 ? free.b : free.a)));
+  orbit = dragging = null;
+});

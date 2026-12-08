@@ -50,6 +50,7 @@
   #editor { background:#000; }
   #stage { position:absolute; inset:0; overflow:hidden; }
   #stage canvas { position:absolute; left:50%; top:50%; transform:translate(-50%,-50%); touch-action:none; }
+  #stage canvas { cursor:grab; } #stage canvas:active { cursor:grabbing; }
   #stage.adding canvas { cursor:crosshair; }
   #panel h2 { font-size:.8rem; font-weight:600; color:var(--fg); margin:0 0 .2em; }
   #panel label { display:grid; grid-template-columns:7.2em 1fr auto; gap:.6em; align-items:center; font-size:.85em; color:var(--mut); }
@@ -76,8 +77,9 @@
   #panel .room { position:absolute; z-index:1; top:max(.8rem, env(safe-area-inset-top)); left:.8rem; right:.8rem; background:var(--panel); border-radius:14px; padding:.6em .9em; grid-template-columns:1fr auto; }
   #panel .room h2 { display:none; }
   #panel .room label { grid-template-columns:auto 1fr; }
-  #panel .room label:last-child { grid-template-columns:auto; }
-  #panel .room label:last-child span { display:none; }
+  #panel .room label.axis { grid-template-columns:auto; }
+  #panel .room label.axis span { display:none; }
+  #panel .room label.check { grid-column:1/-1; grid-template-columns:auto 1fr; } .check input { accent-color:var(--acc); margin:0; }
   #props { position:absolute; z-index:1; left:50%; transform:translateX(-50%); width:min(420px, calc(100% - 1.6rem)); bottom:calc(max(.8rem, env(safe-area-inset-bottom)) + 76px); background:var(--panel); border-radius:14px; padding:.8em .9em; }
 
   /* PC landscape */
@@ -87,8 +89,9 @@
     #panel { background:#16181d; border-left:1px solid rgba(255,255,255,.07); padding:1.6rem 1.4rem; display:flex; flex-direction:column; gap:2rem; overflow-y:auto; }
     #panel .room, #props { position:static; transform:none; width:auto; background:none; padding:0; border-radius:0; grid-template-columns:none; }
     #panel .room h2 { display:block; }
-    #panel .room label, #panel .room label:last-child { grid-template-columns:7.2em 1fr; }
-    #panel .room label:last-child span { display:inline; }
+    #panel .room label, #panel .room label.axis { grid-template-columns:7.2em 1fr; }
+    #panel .room label.axis span { display:inline; }
+    #panel .room label.check { grid-template-columns:auto 1fr; }
     #panel label { grid-template-columns:7.2em 1fr auto; }
     #thumbs img { height:72px; }
     #hint { top:1.2rem; }
@@ -155,11 +158,12 @@
     <div class="group room">
       <h2>Raum</h2>
       <label><span>Abdunkeln</span><input id="amb" type="range" min="0.15" max="1" step="0.01" value="0.55"></label>
-      <label title="Leuchte folgt der Wand frei oder rastet in Schritten an den Raumachsen ein"><span>Ausrichtung</span>
+      <label class="axis" title="Leuchte folgt der Wand frei oder rastet in Schritten an den Raumachsen ein"><span>Ausrichtung</span>
         <select id="snap" aria-label="Ausrichtung der Leuchte">
           <option value="0">frei</option><option value="90" selected>90° Raster</option><option value="45">45° Raster</option><option value="30">30° Raster</option><option value="15">15° Raster</option><option value="5">5° Raster</option>
         </select>
       </label>
+      <label class="check" title="Nach dem Drehen um die Leuchte zurück in das nächste Foto fliegen"><input id="snapView" type="checkbox" checked><span>Ansicht rastet in Fotos ein</span></label>
     </div>
     <div class="group hidden" id="props">
       <div class="props-head"><h2>Leuchte</h2><button id="closeProps" aria-label="Leuchten-Einstellungen schließen">×</button></div>
@@ -176,6 +180,6 @@
 
 <div id="busy"><div id="busyText">…</div></div>
 
-<script type="module" src="app.js?v=28"></script>
+<script type="module" src="app.js?v=29"></script>
 </body>
 </html>
