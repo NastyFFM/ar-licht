@@ -252,6 +252,13 @@ function updateArUi() {
 
 // ---------- WebXR capture (Android Chrome) ----------
 let hitSource = null, lastHit = null, captureReq = false, readFb = null;
+// AR: surfaces ARCore measured (anchor + the centre hit of every photo): exact, unlike the per-photo depth estimate
+const tracked = []; // { p, n }
+function hitPlane(m, from) { // hit pose matrix -> { p, n } with the normal (pose +Y) facing the viewer
+  const p = new THREE.Vector3().setFromMatrixPosition(m), n = new THREE.Vector3(m.elements[4], m.elements[5], m.elements[6]).normalize();
+  if (n.dot(from.clone().sub(p)) < 0) n.negate();
+  return { p, n };
+}
 
 async function startXR() {
   const session = await navigator.xr.requestSession('immersive-ar', {
@@ -322,6 +329,7 @@ function captureXR(frame, ref) {
   const canvas = Object.assign(document.createElement('canvas'), { width: w, height: h });
   canvas.getContext('2d').putImageData(new ImageData(px, w, h), 0, 0);
   const calib = lastHit ? [new THREE.Vector3(lastHit[12], lastHit[13], lastHit[14])] : []; // hit at screen centre = metric depth sample
+  if (lastHit) tracked.push(hitPlane(new THREE.Matrix4().fromArray(lastHit), new THREE.Vector3().setFromMatrixPosition(new THREE.Matrix4().fromArray(view.transform.matrix))));
   addPhoto(canvas, new THREE.Matrix4().fromArray(view.projectionMatrix), new THREE.Matrix4().fromArray(view.transform.matrix), calib);
 }
 
@@ -1001,6 +1009,17 @@ function surfaceAt(x, y) {
   if (!hit?.normal) return null;
   const n = hit.normal.clone().normalize();
   if (n.dot(camera.position.clone().sub(hit.point)) < 0) n.negate();
+  // AR: the depth estimate is off by decimetres and differently in every photo, so a lamp moved on it lands elsewhere
+  // in the other views. If the clicked surface is one ARCore measured, put the lamp on that plane instead: the
+  // photo poses are tracked too, so it then sits at the same spot in every view.
+  let best = null;
+  for (const t of anchor ? [{ p: anchor.pos, n: anchor.normal }, ...tracked] : tracked) {
+    const off = Math.abs(hit.point.clone().sub(t.p).dot(t.n)), den = ray.ray.direction.dot(t.n);
+    if (t.n.dot(n) < 0.8 || off > 0.4 || Math.abs(den) < 0.1 || (best && off >= best.off)) continue;
+    const d = t.p.clone().sub(ray.ray.origin).dot(t.n) / den;
+    if (d > 0) best = { off, p: ray.ray.origin.clone().addScaledVector(ray.ray.direction, d), n: t.n.clone() };
+  }
+  if (best) return { p: best.p, n: best.n, uv: { x: hit.uv.x, y: 1 - hit.uv.y } };
   return { p: hit.point, n, uv: { x: hit.uv.x, y: 1 - hit.uv.y } };
 }
 
