@@ -51,17 +51,20 @@ function buildLampMeshes(kind, col) {
   return g;
 }
 
-// orient object so local +Z = surface normal, local +Y ≈ world up
+// true vertical: WebXR space is gravity-aligned; for uploads it is estimated from floor/ceiling/table normals
+const UP = new THREE.Vector3(0, 1, 0);
+
+// orient object so local +Z = surface normal, local +Y ≈ up
 function orient(obj, pos, n) {
   const z = n.clone().normalize();
-  const ref = Math.abs(z.y) > 0.9 ? new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion) : new THREE.Vector3(0, 1, 0);
+  const ref = Math.abs(z.dot(UP)) > 0.9 ? new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion) : UP.clone();
   const x = ref.clone().cross(z).normalize();
   const y = z.clone().cross(x);
   obj.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(x, y, z));
   obj.position.copy(pos);
 }
 
-const isWall = (n) => Math.abs(n.y) < 0.7;
+const isWall = (n) => Math.abs(n.dot(UP)) < 0.7;
 
 // ---------- three setup ----------
 const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, preserveDrawingBuffer: true });
@@ -310,6 +313,7 @@ async function finishCapture() {
     p.mesh.visible = false;
     scene.add(p.mesh);
   }
+  if (uploadMode) estimateUp();
   if (anchor && isWall(anchor.normal)) addLamp('halo', anchor.pos, anchor.normal); // floor anchor only calibrates scale
   else $('#add').onclick();
   selectLamp(null);
@@ -318,6 +322,29 @@ async function finishCapture() {
   busy(null);
   goTo(0, false);
   renderer.setAnimationLoop(editorFrame);
+}
+
+// Photo 0's camera defines "up" for uploads, and it is rarely held level. Horizontal surfaces (floor, ceiling,
+// table tops) give the real vertical: average the near-vertical mesh normals, then tighten once around that mean.
+function estimateUp() {
+  let est = new THREE.Vector3(0, 1, 0);
+  const n = new THREE.Vector3();
+  for (const minDot of [0.8, 0.95]) {
+    const sum = new THREE.Vector3();
+    let cnt = 0, total = 0;
+    for (const p of photos) {
+      const a = p.mesh.geometry.attributes.normal;
+      for (let i = 0; i < a.count; i += 3, total++) {
+        n.fromBufferAttribute(a, i);
+        const d = n.dot(est);
+        if (Math.abs(d) > minDot) { sum.addScaledVector(n, Math.sign(d)); cnt++; }
+      }
+    }
+    if (cnt < total * 0.02) return; // no floor/ceiling visible: keep what we have
+    est = sum.normalize();
+  }
+  UP.copy(est);
+  console.info('up', UP.toArray().map((v) => v.toFixed(3)).join(' '));
 }
 
 // separable box blur in place: model depth is bumpy, bumps show up as speckle in the relighting
@@ -373,7 +400,7 @@ function calibrate(p) {
 }
 
 // ---------- upload mode: camera poses from feature matches (ORB + PnP, OpenCV.js) ----------
-let cvP = null;
+let cvP = null, cvLib = null;
 function loadCV() {
   return (cvP ??= new Promise((res, rej) => {
     const s = Object.assign(document.createElement('script'), { src: OPENCV, async: true, onerror: rej });
@@ -458,7 +485,8 @@ async function registerPhotos() {
       console.info(`photo ${i}: ${best.inliers} inliers, depth scale ${median(best.ratios).toFixed(2)}`);
     }
   }
-  f.forEach((x) => x.desc.delete());
+  photos.forEach((p, i) => (p.feat = f[i])); // kept for mapping lamp positions between photos
+  cvLib = cv;
   const lost = photos.filter((p) => !p.posed).length;
   if (lost) console.warn(lost, 'photo(s) could not be located; they share photo 0 pose');
 }
@@ -592,13 +620,19 @@ function buildThumbs() {
 function editorFrame() {
   updateFlight();
   camera.updateMatrixWorld();
+  if (flight) return renderCrossfade();
+  setLamps(photos[current]);
+  renderer.render(scene, camera);
+}
+
+// lamps (meshes + light uniforms) as they sit in photo p
+function setLamps(p) {
   const u = lightUniforms;
   u.nL.value = lamps.length;
   lamps.forEach((l, i) => {
-    const def = LAMPS[l.kind], g = l.group;
-    const a = snapped(l, flight ? flight.from : photos[current]), b = flight ? snapped(l, flight.to) : a, e = flight?.e ?? 0;
-    g.position.lerpVectors(a.pos, b.pos, e);
-    g.quaternion.slerpQuaternions(a.q, b.q, e);
+    const def = LAMPS[l.kind], g = l.group, s = snapped(l, p);
+    g.position.copy(s.pos);
+    g.quaternion.copy(s.q);
     g.updateMatrixWorld();
     u.lPos.value[i].fromArray(def.emit).applyMatrix4(g.matrixWorld);
     u.lDir.value[i].set(0, 1, 0).applyQuaternion(g.quaternion);
@@ -606,7 +640,6 @@ function editorFrame() {
     u.lCol.value[i].set(c.r, c.g, c.b);
     u.lPar.value[i].set(l.power, def.cone, def.beam);
   });
-  if (flight) renderCrossfade(); else renderer.render(scene, camera);
 }
 
 // Flight: render the old and the new photo separately, then blend per pixel.
@@ -636,6 +669,7 @@ function renderCrossfade() {
   for (const [rt, show, hide] of [[rtA, from, to], [rtB, to, from]]) {
     rt.setSize(bufSize.x, bufSize.y);
     show.mesh.visible = true; hide.mesh.visible = false;
+    setLamps(show); // each view keeps its own lamp spot, so the blend never shows two half-shifted light patches
     renderer.setRenderTarget(rt);
     renderer.setClearColor(0x000000, 0);
     renderer.clear();
@@ -658,7 +692,12 @@ function snapped(l, p) {
   let s = l.snap.get(p);
   if (s) return s;
   const o = new THREE.Vector3().setFromMatrixPosition(p.cam), dist = l.pos.distanceTo(o);
-  const hit = new THREE.Raycaster(o, l.pos.clone().sub(o).normalize()).intersectObject(p.mesh)[0];
+  let dir = l.pos.clone().sub(o).normalize();
+  // pose estimates are a few cm / degrees off; the wall around the lamp is flat, so map the lamp's pixel
+  // through a local homography of that wall patch instead: it lands at the same spot next to the poster etc.
+  const uv = l.src && p !== l.src && mapPixel(l.src, p, l.uv);
+  if (uv) dir = new THREE.Vector3(uv.x * 2 - 1, 1 - uv.y * 2, 0.5).applyMatrix4(p.proj.clone().invert()).applyMatrix4(p.cam).sub(o).normalize();
+  const hit = new THREE.Raycaster(o, dir).intersectObject(p.mesh)[0];
   const obj = new THREE.Object3D();
   // surface behind the lamp: always snap (a floating lamp is never right); in front: only within SNAP_MAX
   // only the distance comes from this photo; the orientation stays the one from the photo the lamp was placed in,
@@ -667,7 +706,48 @@ function snapped(l, p) {
   l.snap.set(p, (s = { pos: obj.position.clone(), q: obj.quaternion.clone() }));
   return s;
 }
-function moveLamp(l, pos, n) { l.pos = pos.clone(); l.n = n.clone(); l.snap.clear(); }
+// src/uv: the photo and normalized pixel (v from top) where the lamp was put, for mapping it into the other photos
+function moveLamp(l, pos, n, src = null, uv = null) { Object.assign(l, { pos: pos.clone(), n: n.clone(), src, uv }); l.snap.clear(); }
+
+// pixel of photo a -> pixel of photo b via a homography fitted to matches near that pixel and at a similar depth
+function mapPixel(a, b, uv) {
+  const cv = cvLib, fa = a.feat, fb = b.feat;
+  if (!cv || !fa || !fb || !b.posed) return null;
+  a.pairs ??= new Map();
+  let pr = a.pairs.get(b);
+  if (!pr) {
+    const bf = new cv.BFMatcher(cv.NORM_HAMMING), knn = new cv.DMatchVectorVector();
+    bf.knnMatch(fa.desc, fb.desc, knn, 2);
+    pr = [];
+    for (let i = 0; i < knn.size(); i++) {
+      const m = knn.get(i);
+      if (m.size() < 2 || m.get(0).distance > 0.75 * m.get(1).distance) continue;
+      const pa = fa.pts[m.get(0).queryIdx], pb = fb.pts[m.get(0).trainIdx];
+      pr.push([pa.x, pa.y, pb.x, pb.y, depthAt(a, pa.x / fa.w, pa.y / fa.h)]);
+    }
+    bf.delete(); knn.delete();
+    a.pairs.set(b, pr);
+  }
+  const cx = uv.x * fa.w, cy = uv.y * fa.h, z = depthAt(a, uv.x, uv.y);
+  let sel = [];
+  for (const R of [0.15, 0.25, 0.4]) {
+    const r2 = (R * Math.max(fa.w, fa.h)) ** 2;
+    sel = pr.filter((m) => (m[0] - cx) ** 2 + (m[1] - cy) ** 2 < r2 && Math.abs(m[4] - z) < 0.2 * z);
+    if (sel.length >= 15) break;
+  }
+  if (sel.length < 15) return null;
+  const A = cv.matFromArray(sel.length, 2, cv.CV_32F, sel.flatMap((m) => [m[0], m[1]]));
+  const B = cv.matFromArray(sel.length, 2, cv.CV_32F, sel.flatMap((m) => [m[2], m[3]]));
+  const mask = new cv.Mat(), H = cv.findHomography(A, B, cv.RANSAC, 3, mask);
+  let out = null;
+  if (!H.empty() && cv.countNonZero(mask) >= 10) {
+    const h = H.data64F, w = h[6] * cx + h[7] * cy + h[8];
+    const x = (h[0] * cx + h[1] * cy + h[2]) / w / fb.w, y = (h[3] * cx + h[4] * cy + h[5]) / w / fb.h;
+    if (x >= 0 && x <= 1 && y >= 0 && y <= 1) out = { x, y };
+  }
+  [A, B, mask, H].forEach((m) => m.delete());
+  return out;
+}
 
 function addLamp(kind, pos, normal) {
   const l = { kind, kelvin: 2700, power: 1.5, group: new THREE.Group(), snap: new Map() };
@@ -722,7 +802,7 @@ function surfaceAt(x, y) {
   if (!hit?.normal) return null;
   const n = hit.normal.clone().normalize();
   if (n.dot(camera.position.clone().sub(hit.point)) < 0) n.negate();
-  return { p: hit.point, n };
+  return { p: hit.point, n, uv: { x: hit.uv.x, y: 1 - hit.uv.y } };
 }
 
 let dragging = null;
@@ -731,7 +811,9 @@ renderer.domElement.addEventListener('pointerdown', (e) => {
   if (addMode) {
     const s = surfaceAt(e.clientX, e.clientY);
     if (!s) return;
-    selectLamp(addLamp('halo', s.p, s.n));
+    const l = addLamp('halo', s.p, s.n);
+    moveLamp(l, s.p, s.n, photos[current], s.uv);
+    selectLamp(l);
     $('#add').onclick();
     return;
   }
@@ -743,6 +825,6 @@ renderer.domElement.addEventListener('pointerdown', (e) => {
 renderer.domElement.addEventListener('pointermove', (e) => {
   if (!dragging) return;
   const s = surfaceAt(e.clientX, e.clientY);
-  if (s) moveLamp(dragging, s.p, s.n);
+  if (s) moveLamp(dragging, s.p, s.n, photos[current], s.uv);
 });
 renderer.domElement.addEventListener('pointerup', () => (dragging = null));
