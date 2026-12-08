@@ -314,6 +314,7 @@ async function finishCapture() {
     scene.add(p.mesh);
   }
   if (uploadMode) estimateUp();
+  estimateRoomYaw();
   if (anchor && isWall(anchor.normal)) addLamp('halo', anchor.pos, anchor.normal); // floor anchor only calibrates scale
   else $('#add').onclick();
   selectLamp(null);
@@ -350,6 +351,36 @@ function estimateUp() {
   }
   UP.copy(est);
   console.info('up', UP.toArray().map((v) => v.toFixed(3)).join(' '));
+}
+
+// Angle lock: lamps snap to the room's axes in steps of SNAP_DEG (0 = follow the wall normal freely), so a bumpy
+// depth estimate does not bend a lamp. The room's axes: up, plus the dominant wall direction (mod 90°), found by
+// averaging 4x the azimuth of all wall normals (the circular-mean trick for a 4-fold symmetric quantity).
+let SNAP_DEG = 90;
+const roomX = new THREE.Vector3(1, 0, 0);
+function estimateRoomYaw() {
+  const x0 = new THREE.Vector3(1, 0, 0).projectOnPlane(UP).normalize(), z0 = x0.clone().cross(UP); // horizontal basis
+  const n = new THREE.Vector3();
+  let c = 0, s = 0;
+  for (const p of photos) {
+    const a = p.mesh.geometry.attributes.normal;
+    for (let i = 0; i < a.count; i += 3) {
+      n.fromBufferAttribute(a, i);
+      if (Math.abs(n.dot(UP)) > 0.3) continue;
+      const th = Math.atan2(n.dot(z0), n.dot(x0));
+      c += Math.cos(4 * th); s += Math.sin(4 * th);
+    }
+  }
+  const yaw = Math.atan2(s, c) / 4;
+  roomX.copy(x0).multiplyScalar(Math.cos(yaw)).addScaledVector(z0, Math.sin(yaw));
+}
+function snapNormal(n) {
+  if (!SNAP_DEG) return n.clone().normalize();
+  const st = THREE.MathUtils.degToRad(SNAP_DEG), roomZ = roomX.clone().cross(UP);
+  const el = Math.round(Math.asin(THREE.MathUtils.clamp(n.dot(UP), -1, 1)) / st) * st;
+  const az = Math.round(Math.atan2(n.dot(roomZ), n.dot(roomX)) / st) * st;
+  const e = THREE.MathUtils.clamp(el, -Math.PI / 2, Math.PI / 2);
+  return roomX.clone().multiplyScalar(Math.cos(e) * Math.cos(az)).addScaledVector(roomZ, Math.cos(e) * Math.sin(az)).addScaledVector(UP, Math.sin(e));
 }
 
 // separable box blur in place: model depth is bumpy, bumps show up as speckle in the relighting
@@ -698,7 +729,8 @@ function snapped(l, p) {
   let s = l.snap.get(p);
   if (s) return s;
   const obj = new THREE.Object3D();
-  orient(obj, l.pos, l.n); // the lamp as placed
+  const ln = snapNormal(l.n);
+  orient(obj, l.pos, ln); // the lamp as placed
   const o = new THREE.Vector3().setFromMatrixPosition(p.cam);
   // The depth model is off by different amounts in every photo, so 3D positions carry over only roughly. The wall
   // does better: its pixels map between photos through a plane homography. Map the lamp's pixel and a pixel 15 cm
@@ -719,11 +751,11 @@ function snapped(l, p) {
   // (e.g. a chair), so the lamp stays behind it. Depth disagrees by tens of cm between photos, hence the relative margin.
   const onSurface = hit && hit.distance - dist > -Math.max(SNAP_MAX, 0.25 * dist);
   obj.position.copy(onSurface ? hit.point : o.clone().addScaledVector(dir, dist));
-  if (H && onSurface) {
+  if (H && onSurface && !SNAP_DEG) { // angle lock: orientation comes from the room axes alone
     const up = new THREE.Vector3(0, 1, 0).applyQuaternion(obj.quaternion);
     const hu = new THREE.Raycaster(o, toB(l.pos.clone().addScaledVector(up, 0.15))).intersectObject(p.mesh)[0];
     if (hu) { // keep the wall normal, take the roll from the mapped up pixel
-      const z = l.n.clone().normalize(), y = hu.point.sub(hit.point);
+      const z = ln.clone(), y = hu.point.sub(hit.point);
       y.addScaledVector(z, -y.dot(z));
       if (y.lengthSq() > 1e-6) {
         y.normalize();
@@ -812,6 +844,7 @@ $('#types').append(...Object.entries(LAMPS).map(([k, d]) => {
 }));
 $('#kelvin').oninput = (e) => { selected.kelvin = +e.target.value; rebuildLamp(selected); };
 $('#power').oninput = (e) => { selected.power = +e.target.value; };
+$('#snap').onchange = (e) => { SNAP_DEG = +e.target.value; lamps.forEach((l) => l.snap.clear()); };
 $('#amb').oninput = (e) => { lightUniforms.amb.value = +e.target.value; };
 $('#del').onclick = () => { selected.group.removeFromParent(); lamps.splice(lamps.indexOf(selected), 1); selectLamp(null); };
 $('#desel').onclick = () => selectLamp(null);
