@@ -661,11 +661,9 @@ function snapped(l, p) {
   const hit = new THREE.Raycaster(o, l.pos.clone().sub(o).normalize()).intersectObject(p.mesh)[0];
   const obj = new THREE.Object3D();
   // surface behind the lamp: always snap (a floating lamp is never right); in front: only within SNAP_MAX
-  if (hit?.normal && hit.distance - dist > -SNAP_MAX) {
-    const n = hit.normal.clone().normalize();
-    if (n.dot(o.clone().sub(hit.point)) < 0) n.negate();
-    orient(obj, hit.point, n);
-  } else orient(obj, l.pos, l.n);
+  // only the distance comes from this photo; the orientation stays the one from the photo the lamp was placed in,
+  // since normals from a grazing view (wall seen at a steep angle) are unreliable and tip the lamp toward the camera
+  orient(obj, hit && hit.distance - dist > -SNAP_MAX ? hit.point : l.pos, l.n);
   l.snap.set(p, (s = { pos: obj.position.clone(), q: obj.quaternion.clone() }));
   return s;
 }
