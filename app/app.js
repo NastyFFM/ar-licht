@@ -455,6 +455,7 @@ async function registerPhotos() {
       if (!best.cam) continue;
       b.cam = best.cam; b.posed = true;
       b.scale *= THREE.MathUtils.clamp(median(best.ratios), 0.5, 2); // make this photo's depth agree with the shared world scale
+      console.info(`photo ${i}: ${best.inliers} inliers, depth scale ${median(best.ratios).toFixed(2)}`);
     }
   }
   f.forEach((x) => x.desc.delete());
@@ -652,14 +653,15 @@ ring.renderOrder = 10;
 
 // Each photo has its own depth estimate, so the same wall sits a few cm apart between photos.
 // A lamp keeps one world position, but in every photo it is pushed along that camera's ray onto the photo's own surface.
-const SNAP_MAX = 0.4; // m; further than this the ray hit something else (e.g. a chair in front), so keep the lamp where it is
+const SNAP_MAX = 0.4; // m; a surface this much *in front* of the lamp is an occluder (e.g. a chair), so keep the lamp behind it
 function snapped(l, p) {
   let s = l.snap.get(p);
   if (s) return s;
   const o = new THREE.Vector3().setFromMatrixPosition(p.cam), dist = l.pos.distanceTo(o);
   const hit = new THREE.Raycaster(o, l.pos.clone().sub(o).normalize()).intersectObject(p.mesh)[0];
   const obj = new THREE.Object3D();
-  if (hit?.normal && Math.abs(hit.distance - dist) < SNAP_MAX) {
+  // surface behind the lamp: always snap (a floating lamp is never right); in front: only within SNAP_MAX
+  if (hit?.normal && hit.distance - dist > -SNAP_MAX) {
     const n = hit.normal.clone().normalize();
     if (n.dot(o.clone().sub(hit.point)) < 0) n.negate();
     orient(obj, hit.point, n);
