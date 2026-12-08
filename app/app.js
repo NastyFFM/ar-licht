@@ -94,6 +94,12 @@ $('#mode').textContent = hasXR
   : 'Kein WebXR (z. B. iOS Safari): Kamera-Modus mit Gyroskop, Position wird nicht getrackt.';
 $('#go').onclick = () => (hasXR ? startXR() : startFallback()).catch((e) => alert(e.message));
 $('#uploadStart').onchange = (e) => uploadFiles(e.target.files);
+// three photos of a living room shipped with the app, to try the editor without own photos
+$('#example').onclick = async () => {
+  busy('Beispielraum wird geladen …');
+  const files = await Promise.all([1, 2, 3].map(async (i) => new File([await (await fetch(`examples/raum-${i}.jpg`)).blob()], `raum-${i}.jpg`, { type: 'image/jpeg' })));
+  uploadFiles(files);
+};
 async function uploadFiles(files) {
   uploadMode = true;
   loadEstimator();
