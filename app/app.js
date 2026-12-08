@@ -115,7 +115,8 @@ function loadEstimator() {
     const { pipeline, env } = await import('transformers');
     env.allowLocalModels = true;
     env.allowRemoteModels = false;
-    env.localModelPath = new URL('./models/', import.meta.url).href;
+    // path only, no origin: transformers.js skips its local file-exists check for http(s) URLs and then drops the processor
+    env.localModelPath = new URL('./models/', import.meta.url).pathname;
     if (navigator.gpu) {
       try { return await pipeline('depth-estimation', MODEL, { device: 'webgpu', dtype: 'q8' }); }
       catch (e) { console.warn('WebGPU failed, using WASM', e); }
