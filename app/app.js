@@ -295,6 +295,9 @@ async function finishCapture() {
     [p.dh, p.dw] = d.dims.slice(-2);
     p.depth = Float32Array.from(d.data);
     blur(p.depth, p.dw, p.dh, 3);
+    // normals come from a much smoother copy: under grazing wall-washer light every tiny depth bump becomes a visible blotch
+    p.depthN = Float32Array.from(p.depth);
+    for (let k = 0; k < 3; k++) blurEdge(p.depthN, p.dw, p.dh, 10, 0.04);
   }
   if (anchor) photos.forEach(calibrate);
   if (uploadMode && photos.length > 1) {
@@ -330,11 +333,30 @@ function blur(a, w, h, r) {
   }
 }
 
+// separable box blur that only averages neighbours within `rel` of the centre depth, so furniture edges stay sharp
+function blurEdge(a, w, h, r, rel) {
+  const t = new Float32Array(a.length);
+  for (const [n, m, s1, s2] of [[w, h, 1, w], [h, w, w, 1]]) {
+    for (let j = 0; j < m; j++) for (let i = 0; i < n; i++) {
+      const c = a[j * s2 + i * s1], lim = c * rel;
+      let sum = 0, cnt = 0;
+      for (let k = Math.max(0, i - r); k <= Math.min(n - 1, i + r); k++) {
+        const v = a[j * s2 + k * s1];
+        if (Math.abs(v - c) < lim) { sum += v; cnt++; }
+      }
+      t[j * s2 + i * s1] = sum / cnt;
+    }
+    a.set(t);
+  }
+}
+
 const median = (a) => a.slice().sort((x, y) => x - y)[a.length >> 1];
-const depthAt = (p, u, v) => { // u,v in [0,1], v=0 top; metres incl. per-photo scale
-  const x = Math.min(p.dw - 1, Math.max(0, Math.round(u * (p.dw - 1))));
-  const y = Math.min(p.dh - 1, Math.max(0, Math.round(v * (p.dh - 1))));
-  return p.depth[y * p.dw + x] * p.scale;
+// bilinear: nearest-pixel lookup turns a slanted wall into stair steps, which show up as stripes in the lighting
+const depthAt = (p, u, v, arr = p.depth) => { // u,v in [0,1], v=0 top; metres incl. per-photo scale
+  const fx = THREE.MathUtils.clamp(u, 0, 1) * (p.dw - 1), fy = THREE.MathUtils.clamp(v, 0, 1) * (p.dh - 1);
+  const x = Math.min(p.dw - 2, Math.floor(fx)), y = Math.min(p.dh - 2, Math.floor(fy)), ax = fx - x, ay = fy - y, i = y * p.dw + x;
+  const top = arr[i] * (1 - ax) + arr[i + 1] * ax, bot = arr[i + p.dw] * (1 - ax) + arr[i + p.dw + 1] * ax;
+  return (top * (1 - ay) + bot * ay) * p.scale;
 };
 
 // The model already outputs metres; in AR, nudge each photo's scale to the tracked anchor + centre hit.
@@ -472,23 +494,32 @@ void main(){
 
 function buildPhotoMesh(p) {
   const gw = 160, gh = Math.round(gw * p.h / p.w);
-  const pos = new Float32Array((gw + 1) * (gh + 1) * 3), uv = new Float32Array((gw + 1) * (gh + 1) * 2), idx = [];
-  const invP = p.proj.clone().invert(), v = new THREE.Vector3();
+  const N = (gw + 1) * (gh + 1);
+  const pos = new Float32Array(N * 3), posN = new Float32Array(N * 3), nrm = new Float32Array(N * 3), uv = new Float32Array(N * 2), idx = [];
+  const invP = p.proj.clone().invert(), ray = new THREE.Vector3(), v = new THREE.Vector3();
   for (let j = 0, k = 0; j <= gh; j++) for (let i = 0; i <= gw; i++, k++) {
     const u = i / gw, t = j / gh; // t = 0 bottom
-    const z = THREE.MathUtils.clamp(depthAt(p, u, 1 - t), 0.1, 20);
-    v.set(u * 2 - 1, t * 2 - 1, 0.5).applyMatrix4(invP);
-    v.multiplyScalar(z / -v.z).applyMatrix4(p.cam);
-    pos.set([v.x, v.y, v.z], k * 3);
+    ray.set(u * 2 - 1, t * 2 - 1, 0.5).applyMatrix4(invP);
+    ray.divideScalar(-ray.z);
+    for (const [arr, out] of [[p.depth, pos], [p.depthN, posN]]) {
+      v.copy(ray).multiplyScalar(THREE.MathUtils.clamp(depthAt(p, u, 1 - t, arr), 0.1, 20)).applyMatrix4(p.cam);
+      out.set([v.x, v.y, v.z], k * 3);
+    }
     uv.set([u, t], k * 2);
     if (i < gw && j < gh) { const a = k, b = k + 1, c = k + gw + 1, e = c + 1; idx.push(a, b, e, a, e, c); }
+  }
+  // normals by central differences on the smoothed surface
+  const P = (i, j) => v.fromArray(posN, (Math.min(gh, Math.max(0, j)) * (gw + 1) + Math.min(gw, Math.max(0, i))) * 3).clone();
+  for (let j = 0, k = 0; j <= gh; j++) for (let i = 0; i <= gw; i++, k++) {
+    const n = P(i + 1, j).sub(P(i - 1, j)).cross(P(i, j + 1).sub(P(i, j - 1))).normalize();
+    nrm.set([n.x, n.y, n.z], k * 3);
   }
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
   geo.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
   geo.setIndex(idx);
+  geo.setAttribute('normal', new THREE.BufferAttribute(nrm, 3));
   geo.computeBoundingSphere();
-  geo.computeVertexNormals();
   const map = new THREE.CanvasTexture(p.canvas);
   map.colorSpace = THREE.SRGBColorSpace;
   const mat = new THREE.ShaderMaterial({
@@ -628,16 +659,13 @@ function rayAt(x, y) {
   ray.setFromCamera(new THREE.Vector2(((x - r.left) / r.width) * 2 - 1, -((y - r.top) / r.height) * 2 + 1), camera);
   return ray;
 }
-const hitPhoto = (x, y) => rayAt(x, y).intersectObject(photos[current].mesh)[0]?.point;
-
-// normal from a small screen-space cross around the tap: much steadier than a single noisy triangle
+// three interpolates the (smoothed) vertex normal at the hit point
 function surfaceAt(x, y) {
-  const p = hitPhoto(x, y);
-  if (!p) return null;
-  const s = 18, l = hitPhoto(x - s, y), r = hitPhoto(x + s, y), u = hitPhoto(x, y - s), d = hitPhoto(x, y + s);
-  let n = l && r && u && d ? r.clone().sub(l).cross(u.clone().sub(d)).normalize() : new THREE.Vector3(0, 0, 1).applyQuaternion(camera.quaternion);
-  if (n.dot(camera.position.clone().sub(p)) < 0) n.negate();
-  return { p, n };
+  const hit = rayAt(x, y).intersectObject(photos[current].mesh)[0];
+  if (!hit?.normal) return null;
+  const n = hit.normal.clone().normalize();
+  if (n.dot(camera.position.clone().sub(hit.point)) < 0) n.negate();
+  return { p: hit.point, n };
 }
 
 let dragging = null;
