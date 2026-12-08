@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Licht, das zum Raum passt. – AR-Wandleuchte</title>
+<meta name="description" content="AR-Schnappschuss mit KI-Tiefenkarte: virtuelle Wandleuchten realistisch im eigenen Raum platzieren, direkt im Browser.">
+<style>
+  :root { --bg:#0e1014; --bg2:#161920; --fg:#f6ead8; --mut:#a3a7ae; --acc:#f08a1c; --line:rgba(255,255,255,.08); }
+  * { box-sizing:border-box; }
+  html { scroll-behavior:smooth; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:17px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif; -webkit-font-smoothing:antialiased; }
+  a { color:inherit; }
+  .wrap { max-width:1180px; margin:0 auto; padding:0 6vw; }
+
+  header.hero { position:relative; overflow:hidden; min-height:100vh; display:flex; align-items:center;
+    background:radial-gradient(60% 60% at 75% 40%, rgba(240,138,28,.22), transparent 70%), radial-gradient(90% 70% at 10% 100%, #1c2029, var(--bg)); }
+  .hero .wrap { display:grid; grid-template-columns:1.1fr .9fr; gap:5vw; align-items:center; padding-top:6vh; padding-bottom:6vh; }
+  .eyebrow { text-transform:uppercase; letter-spacing:.18em; font-size:.75rem; color:var(--acc); font-weight:600; }
+  h1 { font-size:clamp(2.8rem, 6.5vw, 5.4rem); line-height:.98; letter-spacing:-.03em; margin:.3em 0 .35em; }
+  .bar { width:4.2rem; height:4px; background:var(--acc); margin:0 0 1.6rem; border-radius:2px; }
+  .lead { font-size:1.15rem; color:#ddd5c9; max-width:34em; margin:0 0 2.2rem; }
+
+  .cta { display:flex; gap:1.4rem; align-items:center; flex-wrap:wrap; }
+  .qr { background:#fff; border-radius:18px; padding:12px; width:156px; height:156px; box-shadow:0 20px 60px rgba(0,0,0,.45), 0 0 0 1px rgba(255,255,255,.1); }
+  .qr svg { display:block; width:100%; height:100%; }
+  .cta-text strong { display:block; font-size:1.05rem; }
+  .cta-text span { color:var(--mut); font-size:.9rem; }
+  .btn { display:inline-block; margin-top:.8rem; background:var(--acc); color:#1a1205; text-decoration:none; font-weight:650; padding:.75em 1.4em; border-radius:999px; transition:transform .15s, box-shadow .15s; }
+  .btn:hover { transform:translateY(-2px); box-shadow:0 10px 30px rgba(240,138,28,.35); }
+
+  .phone { position:relative; justify-self:center; width:min(330px, 72vw); aspect-ratio:392/850; padding:12px; border-radius:46px;
+    background:linear-gradient(145deg, #3a3d44, #15171b 40%, #2b2e34); box-shadow:0 40px 120px rgba(0,0,0,.6), 0 0 0 1px rgba(255,255,255,.08), inset 0 0 0 2px rgba(255,255,255,.05); }
+  .phone::after { content:""; position:absolute; inset:-30% -40%; z-index:-1; background:radial-gradient(closest-side, rgba(240,138,28,.28), transparent); filter:blur(20px); }
+  .phone video { width:100%; height:100%; object-fit:cover; border-radius:35px; display:block; background:#000; }
+
+  section { padding:14vh 0; border-top:1px solid var(--line); }
+  h2 { font-size:clamp(1.9rem, 3.6vw, 2.8rem); letter-spacing:-.02em; line-height:1.05; margin:.3em 0 1.2em; }
+  .steps { display:grid; grid-template-columns:repeat(3, 1fr); gap:1.4rem; counter-reset:s; }
+  .step { background:var(--bg2); border:1px solid var(--line); border-radius:20px; padding:1.8rem; counter-increment:s; }
+  .step::before { content:"0" counter(s); display:block; font-size:2.4rem; font-weight:700; color:var(--acc); letter-spacing:-.03em; margin-bottom:.6rem; }
+  .step h3 { margin:0 0 .4rem; font-size:1.15rem; }
+  .step p { margin:0; color:var(--mut); font-size:.97rem; }
+
+  figure { margin:0; }
+  .onepager img { width:100%; display:block; border-radius:22px; box-shadow:0 30px 100px rgba(0,0,0,.55); border:1px solid var(--line); }
+  .onepager figcaption { color:var(--mut); font-size:.9rem; margin-top:1rem; }
+
+  .tech { display:grid; grid-template-columns:repeat(4, 1fr); gap:1px; background:var(--line); border:1px solid var(--line); border-radius:20px; overflow:hidden; }
+  .tech div { background:var(--bg); padding:1.4rem; }
+  .tech b { display:block; color:var(--fg); margin-bottom:.3rem; }
+  .tech span { color:var(--mut); font-size:.9rem; }
+
+  footer { border-top:1px solid var(--line); padding:3rem 0; color:var(--mut); font-size:.85rem; }
+
+  @media (max-width: 860px) {
+    .hero .wrap { grid-template-columns:1fr; text-align:left; }
+    .phone { order:2; }
+    .steps, .tech { grid-template-columns:1fr; }
+    .qr { width:128px; height:128px; }
+  }
+  @media (prefers-reduced-motion: reduce) { html { scroll-behavior:auto; } .btn { transition:none; } }
+</style>
+</head>
+<body>
+
+<header class="hero">
+  <div class="wrap">
+    <div>
+      <div class="eyebrow">AR · KI-Tiefenkarte · Browser</div>
+      <h1>Licht, das<br>zum Raum passt.</h1>
+      <div class="bar"></div>
+      <p class="lead">Ein AR-Schnappschuss mit Tiefenkarte erfasst die Raumgeometrie. So fällt das Licht der frei platzierten virtuellen Wandleuchte realistisch auf Wände und Möbel. Danach stellst du Position und Licht vom Sofa aus ein. Das Handy muss dabei nicht mehr auf die Wand zeigen.</p>
+      <div class="cta">
+        <div class="qr" id="qr" role="img" aria-label="QR-Code zur App"></div>
+        <div class="cta-text">
+          <strong>Mit dem Handy scannen</strong>
+          <span>Am besten in Chrome auf Android.<br>Keine Installation nötig.</span><br>
+          <a class="btn" id="open" href="app/">App öffnen</a>
+        </div>
+      </div>
+    </div>
+    <div class="phone">
+      <video src="assets/videos/Wandleuchte%20demo.mp4" poster="assets/videos/poster.jpg" autoplay muted loop playsinline preload="metadata" aria-label="Bildschirmaufnahme der App auf Android"></video>
+    </div>
+  </div>
+</header>
+
+<section>
+  <div class="wrap">
+    <div class="eyebrow">So funktioniert's</div>
+    <h2>Einmal scannen.<br>Bequem einrichten.</h2>
+    <div class="steps">
+      <div class="step"><h3>Anker setzen</h3><p>AR starten und den Anker dort an die Wand setzen, wo die Leuchte hängen soll.</p></div>
+      <div class="step"><h3>Fotos machen</h3><p>Ein paar Fotos aus verschiedenen Blickwinkeln. Jedes speichert Kameraposition und Bildwinkel.</p></div>
+      <div class="step"><h3>Licht gestalten</h3><p>Eine KI im Browser berechnet die Tiefe jedes Fotos. Leuchten platzieren, Farbtemperatur und Helligkeit einstellen, zwischen den Ansichten fliegen.</p></div>
+    </div>
+  </div>
+</section>
+
+<section class="onepager">
+  <div class="wrap">
+    <div class="eyebrow">Konzept</div>
+    <h2>Der One-Pager</h2>
+    <figure>
+      <img src="assets/stills/AR-Wandleuchte%20und%203D-Couchscan.png" alt="One-Pager: Licht, das zum Raum passt. Smartphone zeigt eine virtuelle Wandleuchte über einem gescannten Sofa." loading="lazy" width="1672" height="941">
+      <figcaption>Konzeptvisual: AR-Wandleuchte und 3D-Scan des Sofas.</figcaption>
+    </figure>
+  </div>
+</section>
+
+<section>
+  <div class="wrap">
+    <div class="eyebrow">Technik</div>
+    <h2>Alles läuft im Browser.</h2>
+    <div class="tech">
+      <div><b>WebXR</b><span>Hit-Test für den Anker, Kamerabild plus Pose pro Foto.</span></div>
+      <div><b>Depth Anything V2</b><span>Tiefenschätzung on-device via transformers.js (WebGPU / WASM).</span></div>
+      <div><b>three.js</b><span>Fotos als 3D-Netz, Relighting im Shader, Kameraflug zwischen Ansichten.</span></div>
+      <div><b>iOS</b><span>Ohne WebXR: Kamera- und Upload-Modus mit Gyroskop.</span></div>
+    </div>
+  </div>
+</section>
+
+<footer>
+  <div class="wrap">Prototyp · <a href="https://github.com/NastyFFM/ar-licht">Quellcode auf GitHub</a></div>
+</footer>
+
+<script type="module">
+  import qrcode from 'https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/+esm';
+  const url = new URL('app/', location.href).href;
+  const qr = qrcode(0, 'M');
+  qr.addData(url);
+  qr.make();
+  document.getElementById('qr').innerHTML = qr.createSvgTag({ cellSize: 4, margin: 0, scalable: true });
+</script>
+</body>
+</html>
