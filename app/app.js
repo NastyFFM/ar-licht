@@ -98,74 +98,98 @@ async function uploadFiles(files) {
   uploadMode = true;
   loadEstimator();
   busy('Fotos werden gelesen …');
-  for (const f of files) {
+  for (const it of files) { // File, or { file, f35 } from the phone handoff
+    const f = it.file ?? it;
     const img = await createImageBitmap(f); // applies EXIF orientation
     const s = Math.min(1, 1920 / Math.max(img.width, img.height));
     const c = Object.assign(document.createElement('canvas'), { width: Math.round(img.width * s), height: Math.round(img.height * s) });
     c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
-    addPhoto(c, projFromF35(c.width, c.height, (await exifF35(f)) ?? DEFAULT_F35), new THREE.Matrix4(), []);
+    addPhoto(c, projFromF35(c.width, c.height, it.f35 ?? (await exifF35(f)) ?? DEFAULT_F35), new THREE.Matrix4(), []);
   }
   finishCapture().catch((err) => { busy(null); alert(err.message); });
 }
 
 // ---------- phone -> PC handoff ----------
-// The PC shows a QR code with its WebRTC peer id; the phone opens ?send=<id>, picks photos and sends the original
-// files (EXIF intact) peer-to-peer. The public PeerJS broker only brokers the connection; photos do not pass through it.
-const PEERJS = 'https://cdn.jsdelivr.net/npm/peerjs@1.5.4/+esm';
+// The PC shows a QR code: ?send=<random topic>#<AES key>. The phone shrinks the photos to editor size (reading the
+// EXIF focal length first), encrypts them with AES-GCM and posts them to that topic on ntfy.sh, a free relay that
+// keeps files for a few hours. The PC listens on the topic and decrypts. The key sits in the URL fragment, which the
+// browser never sends to any server, so the relay only ever sees ciphertext. (WebRTC was tried: on many home
+// networks no path is found, and PeerJS's public TURN relay does not answer.)
+const RELAY = 'https://ntfy.sh/';
+const b64u = (u8) => btoa(String.fromCharCode(...u8)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const unb64u = (s) => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
+const aesKey = (raw) => crypto.subtle.importKey('raw', raw, 'AES-GCM', false, ['encrypt', 'decrypt']);
 const sendTo = new URLSearchParams(location.search).get('send');
-if (sendTo) startSender(sendTo);
+if (sendTo) startSender(sendTo, location.hash.slice(1));
 else if (matchMedia('(pointer: fine)').matches) startReceiver(); // PC: offer the phone handoff
 
 async function startReceiver() {
-  const [{ Peer }, { default: qrcode }] = await Promise.all([import(PEERJS), import('https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/+esm')]);
-  const peer = new Peer();
-  peer.on('open', (id) => {
-    const url = new URL(location.href);
-    url.search = `?send=${id}`;
-    const qr = qrcode(0, 'M');
-    qr.addData(url.href);
-    qr.make();
-    $('#qr').innerHTML = qr.createSvgTag({ cellSize: 4, margin: 0, scalable: true });
-    $('#qr').title = url.href;
-    $('#handoff').classList.remove('hidden');
-  });
-  peer.on('error', (e) => console.warn('handoff', e.type));
-  peer.on('connection', (conn) => {
-    const files = [];
-    conn.on('open', () => ($('#handoffText').textContent = 'Handy verbunden – warte auf Fotos …'));
-    conn.on('data', (m) => {
-      if (m.file) {
-        files.push(new File([m.data], m.file, { type: m.type }));
-        $('#handoffText').textContent = `${files.length} Foto(s) empfangen …`;
-      } else if (m.done) {
-        conn.send({ got: files.length });
-        if (files.length === m.done && $('#start').classList.contains('show')) { peer.destroy(); uploadFiles(files); }
-      }
-    });
-  });
+  const { default: qrcode } = await import('https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/+esm');
+  const topic = 'arlicht-' + b64u(crypto.getRandomValues(new Uint8Array(12)));
+  const raw = crypto.getRandomValues(new Uint8Array(32)), key = await aesKey(raw);
+  const url = new URL(location.href);
+  url.search = `?send=${topic}`;
+  url.hash = b64u(raw);
+  const qr = qrcode(0, 'L');
+  qr.addData(url.href);
+  qr.make();
+  $('#qr').innerHTML = qr.createSvgTag({ cellSize: 4, margin: 0, scalable: true });
+  $('#qr').title = url.href;
+  $('#handoff').classList.remove('hidden');
+  const got = [];
+  let expected = 0;
+  const es = new EventSource(`${RELAY}${topic}/sse`);
+  const finish = () => {
+    if (!expected || got.length < expected || !$('#start').classList.contains('show')) return;
+    es.close();
+    uploadFiles(got);
+  };
+  es.onmessage = async (e) => {
+    const m = JSON.parse(e.data);
+    if (m.message?.startsWith('done:')) { expected = +m.message.slice(5); return finish(); }
+    if (!m.attachment) return;
+    $('#handoffText').textContent = `Foto ${got.length + 1} wird empfangen …`;
+    const buf = new Uint8Array(await (await fetch(m.attachment.url)).arrayBuffer());
+    const plain = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: buf.slice(0, 12) }, key, buf.slice(12)));
+    const n = new DataView(plain.buffer).getUint32(0), meta = JSON.parse(new TextDecoder().decode(plain.slice(4, 4 + n)));
+    got.push({ file: new File([plain.slice(4 + n)], meta.name, { type: 'image/jpeg' }), f35: meta.f35 });
+    $('#handoffText').textContent = `${got.length} Foto(s) empfangen …`;
+    finish();
+  };
 }
 
-async function startSender(id) {
+async function startSender(topic, k) {
   show('send');
   const status = (t) => ($('#sendStatus').textContent = t);
-  const { Peer } = await import(PEERJS);
-  const peer = new Peer();
-  status('Verbinde mit dem PC …');
-  const conn = await new Promise((res, rej) => {
-    peer.on('error', (e) => rej(new Error(e.type === 'peer-unavailable' ? 'PC nicht erreichbar – QR-Code neu scannen.' : e.message)));
-    peer.on('open', () => { const c = peer.connect(id, { reliable: true }); c.on('open', () => res(c)); });
-  }).catch((e) => status(e.message));
-  if (!conn) return;
-  status('Verbunden. Fotos auswählen.');
-  conn.on('data', (m) => { if (m.got != null) status(`Fertig: ${m.got} Foto(s) am PC angekommen. Weiter geht's am PC.`); });
+  if (!k) return status('Der Link ist unvollständig. Bitte den QR-Code am PC neu scannen.');
+  const key = await aesKey(unb64u(k));
+  status('Bereit. Fotos auswählen.');
   $('#sendPick').onchange = async (e) => {
     const files = [...e.target.files];
-    for (const [i, f] of files.entries()) {
-      status(`Sende Foto ${i + 1}/${files.length} …`);
-      conn.send({ file: f.name, type: f.type, data: await f.arrayBuffer() });
+    try {
+      for (const [i, f] of files.entries()) {
+        status(`Sende Foto ${i + 1}/${files.length} …`);
+        const f35 = await exifF35(f); // read before shrinking: the canvas drops EXIF
+        const img = await createImageBitmap(f), s = Math.min(1, 1920 / Math.max(img.width, img.height));
+        const c = Object.assign(document.createElement('canvas'), { width: Math.round(img.width * s), height: Math.round(img.height * s) });
+        c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+        const jpg = new Uint8Array(await (await new Promise((r) => c.toBlob(r, 'image/jpeg', 0.92))).arrayBuffer());
+        const meta = new TextEncoder().encode(JSON.stringify({ name: f.name, f35 }));
+        const plain = new Uint8Array(4 + meta.length + jpg.length);
+        new DataView(plain.buffer).setUint32(0, meta.length);
+        plain.set(meta, 4); plain.set(jpg, 4 + meta.length);
+        const iv = crypto.getRandomValues(new Uint8Array(12));
+        const enc = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, plain));
+        const body = new Uint8Array(12 + enc.length);
+        body.set(iv); body.set(enc, 12);
+        const r = await fetch(RELAY + topic, { method: 'PUT', body, headers: { Filename: `${i}.bin` } });
+        if (!r.ok) throw new Error(`Upload fehlgeschlagen (${r.status})`);
+      }
+      await fetch(RELAY + topic, { method: 'POST', body: `done:${files.length}` });
+      status(`Fertig: ${files.length} Foto(s) gesendet. Weiter geht's am PC.`);
+    } catch (err) {
+      status(`${err.message}. Bitte nochmal versuchen.`);
     }
-    conn.send({ done: files.length });
-    status('Übertragung läuft …');
   };
 }
 
