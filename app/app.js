@@ -576,6 +576,7 @@ function updateFlight() {
   for (let k = 0; k < 16; k++) m.elements[k] = THREE.MathUtils.lerp(from.proj.elements[k], to.proj.elements[k], e);
   setProjection(m);
   to.mesh.material.uniforms.opacity.value = THREE.MathUtils.smoothstep(e, 0.2, 0.8);
+  flight.e = e;
   if (t === 1) { from.mesh.visible = false; flight = null; }
 }
 
@@ -598,6 +599,9 @@ function editorFrame() {
   u.nL.value = lamps.length;
   lamps.forEach((l, i) => {
     const def = LAMPS[l.kind], g = l.group;
+    const a = snapped(l, flight ? flight.from : photos[current]), b = flight ? snapped(l, flight.to) : a, e = flight?.e ?? 0;
+    g.position.lerpVectors(a.pos, b.pos, e);
+    g.quaternion.slerpQuaternions(a.q, b.q, e);
     g.updateMatrixWorld();
     u.lPos.value[i].fromArray(def.emit).applyMatrix4(g.matrixWorld);
     u.lDir.value[i].set(0, 1, 0).applyQuaternion(g.quaternion);
@@ -612,9 +616,28 @@ function editorFrame() {
 const ring = new THREE.Mesh(new THREE.RingGeometry(0.16, 0.18, 48), new THREE.MeshBasicMaterial({ color: 0xf08a1c, depthTest: false, transparent: true }));
 ring.renderOrder = 10;
 
+// Each photo has its own depth estimate, so the same wall sits a few cm apart between photos.
+// A lamp keeps one world position, but in every photo it is pushed along that camera's ray onto the photo's own surface.
+const SNAP_MAX = 0.4; // m; further than this the ray hit something else (e.g. a chair in front), so keep the lamp where it is
+function snapped(l, p) {
+  let s = l.snap.get(p);
+  if (s) return s;
+  const o = new THREE.Vector3().setFromMatrixPosition(p.cam), dist = l.pos.distanceTo(o);
+  const hit = new THREE.Raycaster(o, l.pos.clone().sub(o).normalize()).intersectObject(p.mesh)[0];
+  const obj = new THREE.Object3D();
+  if (hit?.normal && Math.abs(hit.distance - dist) < SNAP_MAX) {
+    const n = hit.normal.clone().normalize();
+    if (n.dot(o.clone().sub(hit.point)) < 0) n.negate();
+    orient(obj, hit.point, n);
+  } else orient(obj, l.pos, l.n);
+  l.snap.set(p, (s = { pos: obj.position.clone(), q: obj.quaternion.clone() }));
+  return s;
+}
+function moveLamp(l, pos, n) { l.pos = pos.clone(); l.n = n.clone(); l.snap.clear(); }
+
 function addLamp(kind, pos, normal) {
-  const l = { kind, kelvin: 2700, power: 1.5, group: new THREE.Group() };
-  orient(l.group, pos, normal);
+  const l = { kind, kelvin: 2700, power: 1.5, group: new THREE.Group(), snap: new Map() };
+  moveLamp(l, pos, normal);
   lamps.push(l);
   scene.add(l.group);
   rebuildLamp(l);
@@ -686,6 +709,6 @@ renderer.domElement.addEventListener('pointerdown', (e) => {
 renderer.domElement.addEventListener('pointermove', (e) => {
   if (!dragging) return;
   const s = surfaceAt(e.clientX, e.clientY);
-  if (s) orient(dragging.group, s.p, s.n);
+  if (s) moveLamp(dragging, s.p, s.n);
 });
 renderer.domElement.addEventListener('pointerup', () => (dragging = null));
