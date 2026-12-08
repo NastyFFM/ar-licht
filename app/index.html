@@ -57,6 +57,9 @@
   #panel select { background:#22252c; color:var(--fg); border:1px solid rgba(255,255,255,.12); border-radius:8px; padding:.35em .5em; font:inherit; }
   .group { display:grid; gap:.7em; }
   input[type=range] { width:100%; accent-color:var(--acc); }
+  .props-head { display:flex; justify-content:space-between; align-items:center; }
+  #closeProps { width:2rem; height:2rem; padding:0; font-size:1.3rem; line-height:1; background:transparent; color:var(--mut); }
+  #closeProps:hover { color:var(--fg); background:#2a2d34; }
   .types { display:flex; gap:.4em; flex-wrap:wrap; }
   .types button { padding:.45em .9em; font-size:.9em; }
   .types-label { width:100%; font-size:.75rem; color:var(--mut); margin-top:.2em; }
@@ -159,7 +162,7 @@
       </label>
     </div>
     <div class="group hidden" id="props">
-      <h2>Leuchte</h2>
+      <div class="props-head"><h2>Leuchte</h2><button id="closeProps" aria-label="Leuchten-Einstellungen schließen">×</button></div>
       <div class="types" id="types"></div>
       <label><span>Farbtemperatur</span><input id="kelvin" type="range" min="2200" max="6500" step="100"><output id="kOut"></output></label>
       <label><span>Helligkeit</span><input id="power" type="range" min="0" max="4" step="0.05"><output id="pOut"></output></label>
@@ -170,6 +173,6 @@
 
 <div id="busy"><div id="busyText">…</div></div>
 
-<script type="module" src="app.js?v=23"></script>
+<script type="module" src="app.js?v=24"></script>
 </body>
 </html>

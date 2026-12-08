@@ -976,6 +976,7 @@ $('#kelvin').oninput = (e) => { lamps[0].kelvin = +e.target.value; rebuildLamp(l
 $('#power').oninput = (e) => { lamps[0].power = +e.target.value; syncPanel(); };
 $('#snap').onchange = (e) => { SNAP_DEG = +e.target.value; lamps.forEach((l) => l.snap.clear()); };
 $('#amb').oninput = (e) => { lightUniforms.amb.value = +e.target.value; };
+$('#closeProps').onclick = () => selectLamp(null);
 $('#del').onclick = () => { lamps.splice(0).forEach((l) => l.group.removeFromParent()); selectLamp(null); };
 let pendingKind = 'halo';
 $('#add').onclick = () => {
