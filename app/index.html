@@ -166,6 +166,9 @@
       <div class="types" id="types"></div>
       <label><span>Farbtemperatur</span><input id="kelvin" type="range" min="2200" max="6500" step="100"><output id="kOut"></output></label>
       <label><span>Helligkeit</span><input id="power" type="range" min="0" max="4" step="0.05"><output id="pOut"></output></label>
+      <label title="Öffnungswinkel des Lichtkegels"><span>Abstrahlwinkel</span><input id="angle" type="range" min="5" max="89" step="1"><output id="aOut"></output></label>
+      <label title="Ab dieser Entfernung fällt das Licht auf null ab"><span>Reichweite</span><input id="range" type="range" min="0.5" max="10" step="0.1"><output id="rOut"></output></label>
+      <label title="Wie weich der Rand des Lichtkegels ausläuft"><span>Weichheit</span><input id="soft" type="range" min="0" max="1" step="0.01"><output id="sOut"></output></label>
       <button id="del">Leuchte entfernen</button>
     </div>
   </aside>
@@ -173,6 +176,6 @@
 
 <div id="busy"><div id="busyText">…</div></div>
 
-<script type="module" src="app.js?v=25"></script>
+<script type="module" src="app.js?v=26"></script>
 </body>
 </html>

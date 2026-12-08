@@ -660,12 +660,13 @@ const lightUniforms = {
   lCol: { value: Array.from({ length: MAX_LIGHTS }, () => new THREE.Vector3()) },
   lDir: { value: Array.from({ length: MAX_LIGHTS }, () => new THREE.Vector3()) },
   lPar: { value: Array.from({ length: MAX_LIGHTS }, () => new THREE.Vector3()) },
+  lExt: { value: Array.from({ length: MAX_LIGHTS }, () => new THREE.Vector2()) }, // range (m), beam edge width (cos units)
 };
 
 const relightVS = `varying vec3 vW, vN; varying vec2 vUv;
 void main(){ vUv = uv; vN = mat3(modelMatrix) * normal; vW = (modelMatrix*vec4(position,1.)).xyz; gl_Position = projectionMatrix*viewMatrix*vec4(vW,1.); }`;
 const relightFS = `uniform sampler2D map; uniform float amb, opacity; uniform int nL;
-uniform vec3 lPos[${MAX_LIGHTS}], lCol[${MAX_LIGHTS}], lDir[${MAX_LIGHTS}], lPar[${MAX_LIGHTS}];
+uniform vec3 lPos[${MAX_LIGHTS}], lCol[${MAX_LIGHTS}], lDir[${MAX_LIGHTS}], lPar[${MAX_LIGHTS}]; uniform vec2 lExt[${MAX_LIGHTS}];
 varying vec3 vW, vN; varying vec2 vUv;
 void main(){
   vec3 base = texture2D(map, vUv).rgb;
@@ -676,8 +677,9 @@ void main(){
     if (i >= nL) break;
     vec3 L = lPos[i] - vW; float d2 = dot(L, L); L *= inversesqrt(d2);
     float c = dot(-L, lDir[i]), beam = lPar[i].z;
-    float spot = beam < .5 ? 1. : smoothstep(lPar[i].y, lPar[i].y + .15, beam < 1.5 ? abs(c) : beam < 2.5 ? -c : c);
-    acc += lCol[i] * lPar[i].x * (max(dot(n, L), 0.) * spot + .02) / (d2 + .02);
+    float spot = beam < .5 ? 1. : smoothstep(lPar[i].y, lPar[i].y + lExt[i].y, beam < 1.5 ? abs(c) : beam < 2.5 ? -c : c);
+    float r = d2 / (lExt[i].x * lExt[i].x), win = clamp(1. - r * r, 0., 1.); // smooth cut-off at the range
+    acc += lCol[i] * lPar[i].x * (max(dot(n, L), 0.) * spot + .02) / (d2 + .02) * win * win;
   }
   gl_FragColor = vec4(base * (amb + acc), opacity);
   #include <colorspace_fragment>
@@ -800,7 +802,8 @@ function setLamps(p) {
     u.lDir.value[i].set(0, def.floor ? 0 : 1, def.floor ? 1 : 0).applyQuaternion(g.quaternion);
     const c = kelvinColor(l.kelvin);
     u.lCol.value[i].set(c.r, c.g, c.b);
-    u.lPar.value[i].set(l.power * (def.gain ?? 1), def.cone, def.beam);
+    u.lPar.value[i].set(l.power * (def.gain ?? 1), Math.cos(THREE.MathUtils.degToRad(l.angle)), def.beam);
+    u.lExt.value[i].set(l.range, 0.01 + 0.4 * l.soft);
   });
 }
 
@@ -934,8 +937,10 @@ function wallHomography(l, b) {
   return out;
 }
 
+// beam half-angle in degrees from the catalogue's cone (cos)
+const defAngle = (kind) => Math.round(THREE.MathUtils.radToDeg(Math.acos(LAMPS[kind].cone)));
 function addLamp(kind, pos, normal) {
-  const l = { kind, kelvin: 2700, power: 1.5, group: new THREE.Group(), snap: new Map() };
+  const l = { kind, kelvin: 2700, power: 1.5, angle: defAngle(kind), range: 6, soft: 0.35, group: new THREE.Group(), snap: new Map() };
   moveLamp(l, pos, normal);
   lamps.push(l);
   scene.add(l.group);
@@ -965,6 +970,11 @@ function syncPanel() {
   $('#power').value = l.power;
   $('#kOut').textContent = `${l.kelvin} K`;
   $('#pOut').textContent = `${Math.round((l.power / 4) * 100)} %`;
+  const omni = !LAMPS[l.kind].beam; // a bare bulb has no beam: angle and edge do nothing
+  $('#angle').value = l.angle; $('#aOut').textContent = omni ? '–' : `${l.angle * 2}°`;
+  $('#range').value = l.range; $('#rOut').textContent = `${l.range.toFixed(1)} m`;
+  $('#soft').value = l.soft; $('#sOut').textContent = omni ? '–' : `${Math.round(l.soft * 100)} %`;
+  $('#angle').disabled = $('#soft').disabled = omni;
   document.querySelectorAll('#types button').forEach((b) => b.classList.toggle('on', b.dataset.kind === l.kind));
 }
 
@@ -974,7 +984,7 @@ for (const [label, floor] of [['Wandleuchten', false], ['Stehleuchten', true]]) 
       const b = Object.assign(document.createElement('button'), { textContent: d.name });
       b.dataset.kind = k;
       b.onclick = () => {
-        if (!!LAMPS[lamps[0].kind].floor === floor) { lamps[0].kind = k; rebuildLamp(lamps[0]); syncPanel(); }
+        if (!!LAMPS[lamps[0].kind].floor === floor) { Object.assign(lamps[0], { kind: k, angle: defAngle(k) }); rebuildLamp(lamps[0]); syncPanel(); }
         else { pendingKind = k; $('#add').onclick(); } // wall <-> floor: needs a new spot
       };
       return b;
@@ -982,6 +992,7 @@ for (const [label, floor] of [['Wandleuchten', false], ['Stehleuchten', true]]) 
 }
 $('#kelvin').oninput = (e) => { lamps[0].kelvin = +e.target.value; rebuildLamp(lamps[0]); syncPanel(); };
 $('#power').oninput = (e) => { lamps[0].power = +e.target.value; syncPanel(); };
+for (const k of ['angle', 'range', 'soft']) $('#' + k).oninput = (e) => { lamps[0][k] = +e.target.value; syncPanel(); };
 $('#snap').onchange = (e) => { SNAP_DEG = +e.target.value; lamps.forEach((l) => l.snap.clear()); };
 $('#amb').oninput = (e) => { lightUniforms.amb.value = +e.target.value; };
 $('#closeProps').onclick = () => selectLamp(null);
@@ -1033,7 +1044,7 @@ renderer.domElement.addEventListener('pointerdown', (e) => {
     const old = lamps.splice(0)[0];
     old?.group.removeFromParent();
     const l = addLamp(pendingKind, s.p, floor ? UP : s.n);
-    if (old) Object.assign(l, { kelvin: old.kelvin, power: old.power });
+    if (old) Object.assign(l, { kelvin: old.kelvin, power: old.power, range: old.range, soft: old.soft });
     moveLamp(l, s.p, floor ? UP : s.n, photos[current], s.uv);
     rebuildLamp(l);
     selectLamp(l);
