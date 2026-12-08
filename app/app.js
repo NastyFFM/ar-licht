@@ -10,12 +10,17 @@ const DEFAULT_F35 = 26;     // ponytail: 35 mm-equivalent focal length of a typi
 const FLIGHT_MS = 1400;
 
 // ---------- lamp catalogue ----------
-// beam: 0 = omni, 1 = up+down, 2 = down only; cone = cos of beam half-angle
+// gain: floor lamps stand far from walls and ceiling, so the same slider needs more light to look alike
+// beam: 0 = omni, 1 = up+down, 2 = down only, 3 = up only; cone = cos of beam half-angle
+// wall lamps: local +Z = wall normal, +Y = up. Floor lamps (floor: true): local +Z = up, standing on the floor point.
 const LAMPS = {
-  halo:  { name: 'Halo',  beam: 1, cone: 0.55, emit: [0, 0, 0.06] },
-  kubus: { name: 'Kubus', beam: 1, cone: 0.85, emit: [0, 0, 0.05] },
-  globe: { name: 'Globe', beam: 0, cone: 0,    emit: [0, 0, 0.17] },
-  spot:  { name: 'Spot',  beam: 2, cone: 0.8,  emit: [0, -0.06, 0.11] },
+  halo:   { name: 'Halo',   beam: 1, cone: 0.55, emit: [0, 0, 0.06] },
+  kubus:  { name: 'Kubus',  beam: 1, cone: 0.85, emit: [0, 0, 0.05] },
+  globe:  { name: 'Globe',  beam: 0, cone: 0,    emit: [0, 0, 0.17] },
+  spot:   { name: 'Spot',   beam: 2, cone: 0.8,  emit: [0, -0.06, 0.11] },
+  fluter: { name: 'Fluter', floor: true, gain: 8, beam: 3, cone: 0.2, emit: [0, 0, 1.84] },
+  schirm: { name: 'Schirm', floor: true, gain: 5, beam: 1, cone: 0.1, emit: [0, 0, 1.42] },
+  saeule: { name: 'Säule',  floor: true, gain: 4, beam: 0, cone: 0,   emit: [0, 0, 0.65] },
 };
 
 function kelvinColor(k) {
@@ -43,6 +48,21 @@ function buildLampMeshes(kind, col) {
     g.add(new THREE.Mesh(new THREE.CylinderGeometry(0.008, 0.008, 0.11).rotateX(Math.PI / 2).translate(0, 0, 0.055), bronze()));
     g.add(new THREE.Mesh(new THREE.CylinderGeometry(0.035, 0.035, 0.01).rotateX(Math.PI / 2).translate(0, 0, 0.005), bronze()));
     g.add(new THREE.Mesh(new THREE.SphereGeometry(0.065, 32, 16).translate(0, 0, 0.17), bulb(col)));
+  } else if (LAMPS[kind].floor) { // cylinders are built along Y; rotateX(90°) stands them along local Z = up
+    const z = (geo, h) => new THREE.Mesh(geo.rotateX(Math.PI / 2).translate(0, 0, h), bronze());
+    g.add(z(new THREE.CylinderGeometry(0.13, 0.14, 0.02, 32), 0.01));
+    if (kind === 'fluter') {
+      g.add(z(new THREE.CylinderGeometry(0.011, 0.011, 1.76), 0.88));
+      g.add(z(new THREE.CylinderGeometry(0.2, 0.06, 0.08, 32, 1, true), 1.8));
+      g.add(new THREE.Mesh(new THREE.CircleGeometry(0.19, 32).translate(0, 0, 1.83), bulb(col)));
+    } else if (kind === 'schirm') {
+      g.add(z(new THREE.CylinderGeometry(0.011, 0.011, 1.3), 0.65));
+      const shade = z(new THREE.CylinderGeometry(0.2, 0.2, 0.32, 32, 1, true), 1.42);
+      shade.material = new THREE.MeshStandardMaterial({ color: 0xf2e8d8, emissive: col.clone().multiplyScalar(0.7), roughness: 0.9, side: THREE.DoubleSide });
+      g.add(shade);
+    } else {
+      g.add(new THREE.Mesh(new THREE.CylinderGeometry(0.07, 0.07, 1.2, 32).rotateX(Math.PI / 2).translate(0, 0, 0.62), bulb(col)));
+    }
   } else {
     g.add(new THREE.Mesh(new THREE.CylinderGeometry(0.03, 0.03, 0.04).rotateX(Math.PI / 2).translate(0, 0, 0.02), bronze()));
     g.add(new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.03, 0.12, 24).translate(0, 0, 0.11), bronze()));
@@ -57,7 +77,7 @@ const UP = new THREE.Vector3(0, 1, 0);
 // orient object so local +Z = surface normal, local +Y ≈ up
 function orient(obj, pos, n) {
   const z = n.clone().normalize();
-  const ref = Math.abs(z.dot(UP)) > 0.9 ? new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion) : UP.clone();
+  const ref = Math.abs(z.dot(UP)) > 0.9 ? roomX.clone() : UP.clone();
   const x = ref.clone().cross(z).normalize();
   const y = z.clone().cross(x);
   obj.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(x, y, z));
@@ -65,6 +85,7 @@ function orient(obj, pos, n) {
 }
 
 const isWall = (n) => Math.abs(n.dot(UP)) < 0.7;
+const isFloor = (n) => n.dot(UP) > 0.7;
 
 // ---------- three setup ----------
 const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, preserveDrawingBuffer: true });
@@ -407,7 +428,11 @@ async function finishCapture() {
   }
   if (uploadMode) estimateUp();
   estimateRoomYaw();
-  if (anchor && isWall(anchor.normal)) addLamp('halo', anchor.pos, anchor.normal); // floor anchor only calibrates scale
+  // AR: the tracked wall gives the room's axis exactly; the yaw from depth normals can be off by many degrees,
+  // and the angle lock would then turn the lamp away from the wall it was anchored to
+  if (anchor && isWall(anchor.normal)) roomX.copy(anchor.normal).projectOnPlane(UP).normalize();
+  if (anchor && isWall(anchor.normal)) addLamp('halo', anchor.pos, anchor.normal);
+  else if (anchor && isFloor(anchor.normal)) addLamp('schirm', anchor.pos, UP);
   else $('#add').onclick();
   selectLamp(null);
   buildThumbs();
@@ -643,7 +668,7 @@ void main(){
     if (i >= nL) break;
     vec3 L = lPos[i] - vW; float d2 = dot(L, L); L *= inversesqrt(d2);
     float c = dot(-L, lDir[i]), beam = lPar[i].z;
-    float spot = beam < .5 ? 1. : smoothstep(lPar[i].y, lPar[i].y + .15, beam < 1.5 ? abs(c) : -c);
+    float spot = beam < .5 ? 1. : smoothstep(lPar[i].y, lPar[i].y + .15, beam < 1.5 ? abs(c) : beam < 2.5 ? -c : c);
     acc += lCol[i] * lPar[i].x * (max(dot(n, L), 0.) * spot + .02) / (d2 + .02);
   }
   gl_FragColor = vec4(base * (amb + acc), opacity);
@@ -764,10 +789,10 @@ function setLamps(p) {
     g.quaternion.copy(s.q);
     g.updateMatrixWorld();
     u.lPos.value[i].fromArray(def.emit).applyMatrix4(g.matrixWorld);
-    u.lDir.value[i].set(0, 1, 0).applyQuaternion(g.quaternion);
+    u.lDir.value[i].set(0, def.floor ? 0 : 1, def.floor ? 1 : 0).applyQuaternion(g.quaternion);
     const c = kelvinColor(l.kelvin);
     u.lCol.value[i].set(c.r, c.g, c.b);
-    u.lPar.value[i].set(l.power, def.cone, def.beam);
+    u.lPar.value[i].set(l.power * (def.gain ?? 1), def.cone, def.beam);
   });
 }
 
@@ -843,7 +868,7 @@ function snapped(l, p) {
   // (e.g. a chair), so the lamp stays behind it. Depth disagrees by tens of cm between photos, hence the relative margin.
   const onSurface = hit && hit.distance - dist > -Math.max(SNAP_MAX, 0.25 * dist);
   obj.position.copy(onSurface ? hit.point : o.clone().addScaledVector(dir, dist));
-  if (H && onSurface && !SNAP_DEG) { // angle lock: orientation comes from the room axes alone
+  if (H && onSurface && !SNAP_DEG && !LAMPS[l.kind].floor) { // angle lock: orientation comes from the room axes alone
     const up = new THREE.Vector3(0, 1, 0).applyQuaternion(obj.quaternion);
     const hu = new THREE.Raycaster(o, toB(l.pos.clone().addScaledVector(up, 0.15))).intersectObject(p.mesh)[0];
     if (hu) { // keep the wall normal, take the roll from the mapped up pixel
@@ -935,19 +960,28 @@ function syncPanel() {
   document.querySelectorAll('#types button').forEach((b) => b.classList.toggle('on', b.dataset.kind === l.kind));
 }
 
-$('#types').append(...Object.entries(LAMPS).map(([k, d]) => {
-  const b = Object.assign(document.createElement('button'), { textContent: d.name });
-  b.dataset.kind = k;
-  b.onclick = () => { lamps[0].kind = k; rebuildLamp(lamps[0]); syncPanel(); };
-  return b;
-}));
+for (const [label, floor] of [['Wandleuchten', false], ['Stehleuchten', true]]) {
+  $('#types').append(Object.assign(document.createElement('span'), { className: 'types-label', textContent: label }),
+    ...Object.entries(LAMPS).filter(([, d]) => !!d.floor === floor).map(([k, d]) => {
+      const b = Object.assign(document.createElement('button'), { textContent: d.name });
+      b.dataset.kind = k;
+      b.onclick = () => {
+        if (!!LAMPS[lamps[0].kind].floor === floor) { lamps[0].kind = k; rebuildLamp(lamps[0]); syncPanel(); }
+        else { pendingKind = k; $('#add').onclick(); } // wall <-> floor: needs a new spot
+      };
+      return b;
+    }));
+}
 $('#kelvin').oninput = (e) => { lamps[0].kelvin = +e.target.value; rebuildLamp(lamps[0]); syncPanel(); };
 $('#power').oninput = (e) => { lamps[0].power = +e.target.value; syncPanel(); };
 $('#snap').onchange = (e) => { SNAP_DEG = +e.target.value; lamps.forEach((l) => l.snap.clear()); };
 $('#amb').oninput = (e) => { lightUniforms.amb.value = +e.target.value; };
 $('#del').onclick = () => { lamps.splice(0).forEach((l) => l.group.removeFromParent()); selectLamp(null); };
+let pendingKind = 'halo';
 $('#add').onclick = () => {
   addMode = !addMode;
+  if (!addMode && lamps[0]) pendingKind = lamps[0].kind;
+  $('#hint').textContent = LAMPS[pendingKind].floor ? 'Wähle eine Stelle am Boden für die Stehleuchte.' : 'Wähle eine Stelle an der Wand für die Leuchte.';
   $('#add').classList.toggle('on', addMode);
   $('#hint').classList.toggle('hidden', !addMode);
   $('#stage').classList.toggle('adding', addMode);
@@ -973,10 +1007,14 @@ let dragging = null;
 renderer.domElement.addEventListener('pointerdown', (e) => {
   if (flight || current < 0) return;
   if (addMode) {
-    const s = surfaceAt(e.clientX, e.clientY);
-    if (!s) return;
-    const l = addLamp('halo', s.p, s.n);
-    moveLamp(l, s.p, s.n, photos[current], s.uv);
+    const s = surfaceAt(e.clientX, e.clientY), floor = LAMPS[pendingKind].floor;
+    if (!s || (floor ? !isFloor(s.n) : !isWall(s.n))) return; // floor lamps on the floor, wall lamps on walls
+    const old = lamps.splice(0)[0];
+    old?.group.removeFromParent();
+    const l = addLamp(pendingKind, s.p, floor ? UP : s.n);
+    if (old) Object.assign(l, { kelvin: old.kelvin, power: old.power });
+    moveLamp(l, s.p, floor ? UP : s.n, photos[current], s.uv);
+    rebuildLamp(l);
     selectLamp(l);
     $('#add').onclick();
     return;
@@ -988,7 +1026,7 @@ renderer.domElement.addEventListener('pointerdown', (e) => {
 });
 renderer.domElement.addEventListener('pointermove', (e) => {
   if (!dragging) return;
-  const s = surfaceAt(e.clientX, e.clientY);
-  if (s) moveLamp(dragging, s.p, s.n, photos[current], s.uv);
+  const s = surfaceAt(e.clientX, e.clientY), floor = LAMPS[dragging.kind].floor;
+  if (s && (!floor || isFloor(s.n))) moveLamp(dragging, s.p, floor ? UP : s.n, photos[current], s.uv);
 });
 renderer.domElement.addEventListener('pointerup', () => (dragging = null));
