@@ -553,12 +553,9 @@ function goTo(i, animate = true) {
   if (!animate || !from) {
     const { pos, q } = poseOf(to);
     camera.position.copy(pos); camera.quaternion.copy(q); setProjection(to.proj);
-    to.mesh.material.uniforms.opacity.value = 1;
     to.mesh.visible = true;
   } else {
-    flight = { from, to, a: poseOf(from), b: poseOf(to), t0: performance.now() };
-    from.mesh.renderOrder = 0; to.mesh.renderOrder = 1;
-    to.mesh.material.uniforms.opacity.value = 0;
+    flight = { from, to, a: poseOf(from), b: poseOf(to), t0: performance.now(), e: 0 };
   }
   current = i;
   document.querySelectorAll('#thumbs img').forEach((img, k) => img.classList.toggle('on', k === i));
@@ -575,7 +572,6 @@ function updateFlight() {
   const m = new THREE.Matrix4();
   for (let k = 0; k < 16; k++) m.elements[k] = THREE.MathUtils.lerp(from.proj.elements[k], to.proj.elements[k], e);
   setProjection(m);
-  to.mesh.material.uniforms.opacity.value = THREE.MathUtils.smoothstep(e, 0.2, 0.8);
   flight.e = e;
   if (t === 1) { from.mesh.visible = false; flight = null; }
 }
@@ -609,7 +605,45 @@ function editorFrame() {
     u.lCol.value[i].set(c.r, c.g, c.b);
     u.lPar.value[i].set(l.power, def.cone, def.beam);
   });
-  renderer.render(scene, camera);
+  if (flight) renderCrossfade(); else renderer.render(scene, camera);
+}
+
+// Flight: render the old and the new photo separately, then blend per pixel.
+// Where both have content it is a plain crossfade; where only one does, it fades against black
+// (old one out in the second half, new one in during the first), so nothing pops at the end.
+const rtA = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, samples: 4 }), rtB = rtA.clone();
+const blendScene = new THREE.Scene();
+const blendQuad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), new THREE.ShaderMaterial({
+  uniforms: { a: { value: rtA.texture }, b: { value: rtB.texture }, f: { value: 0 } },
+  vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0., 1.); }',
+  fragmentShader: `uniform sampler2D a, b; uniform float f; varying vec2 vUv;
+void main(){
+  vec4 A = texture2D(a, vUv), B = texture2D(b, vUv);
+  float wa = (1. - f) * A.a, wb = f * B.a;
+  gl_FragColor = vec4((A.rgb * wa + B.rgb * wb) / max(wa + wb, .5), 1.);
+  #include <colorspace_fragment>
+}`,
+  depthTest: false, depthWrite: false,
+}));
+blendQuad.frustumCulled = false;
+blendScene.add(blendQuad);
+const bufSize = new THREE.Vector2();
+
+function renderCrossfade() {
+  const { from, to, e } = flight;
+  renderer.getDrawingBufferSize(bufSize);
+  for (const [rt, show, hide] of [[rtA, from, to], [rtB, to, from]]) {
+    rt.setSize(bufSize.x, bufSize.y);
+    show.mesh.visible = true; hide.mesh.visible = false;
+    renderer.setRenderTarget(rt);
+    renderer.setClearColor(0x000000, 0);
+    renderer.clear();
+    renderer.render(scene, camera);
+  }
+  renderer.setRenderTarget(null);
+  from.mesh.visible = to.mesh.visible = true;
+  blendQuad.material.uniforms.f.value = THREE.MathUtils.smoothstep(e, 0.1, 0.9);
+  renderer.render(blendScene, camera);
 }
 
 // ---------- editor: lamps ----------
