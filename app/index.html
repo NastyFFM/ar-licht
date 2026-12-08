@@ -22,6 +22,16 @@
   #start p { max-width:32em; color:#d8d2c8; }
   #start .hint { color:var(--mut); font-size:.85em; margin-top:2em; }
 
+  #handoff { display:flex; gap:1.2rem; align-items:center; margin-top:2em; padding:1rem; background:var(--panel); border-radius:16px; max-width:32em; }
+  #handoff .qr { flex:none; width:148px; height:148px; background:#fff; border-radius:12px; padding:10px; }
+  #handoff .qr svg { display:block; width:100%; height:100%; }
+  #handoff b { display:block; margin-bottom:.3em; }
+  #handoff p { margin:0; font-size:.9em; color:var(--mut); }
+  #send { padding:12vh 8vw; background:radial-gradient(120% 80% at 80% 20%, #2a2f3a, var(--bg)); }
+  #send h1 { font-size:2.2rem; line-height:1.05; margin:0 0 .6em; }
+  #send p { color:#d8d2c8; }
+  #sendStatus { color:var(--mut); }
+
   #ar { background:transparent; }
   #ar video { position:absolute; inset:0; width:100%; height:100%; object-fit:cover; }
   #ar .status { position:absolute; top:max(1rem, env(safe-area-inset-top)); left:1rem; right:1rem; text-align:center; background:var(--panel); padding:.6em 1em; border-radius:12px; }
@@ -68,8 +78,20 @@
     <button id="go" class="primary">AR starten</button>
     <button onclick="this.nextElementSibling.click()">Fotos hochladen</button><input id="uploadStart" type="file" accept="image/*" multiple class="hidden">
   </div>
+  <div id="handoff" class="hidden">
+    <div class="qr" id="qr" role="img" aria-label="QR-Code: Fotos vom Handy senden"></div>
+    <div><b>Fotos vom Handy senden</b><p id="handoffText">QR-Code mit dem Handy scannen, Fotos des Raums auswählen – sie landen direkt hier im Editor.</p></div>
+  </div>
   <p class="hint">Ohne AR: 1–6 Fotos desselben Raums hochladen. Die KI schätzt Tiefe in Metern, Kamerawinkel kommen aus den EXIF-Daten, die Positionen zwischen den Fotos aus übereinstimmenden Bildpunkten.</p>
   <p class="hint" id="mode"></p>
+</section>
+
+<section id="send" class="screen">
+  <h1>Fotos an den PC senden</h1>
+  <div class="bar"></div>
+  <p>Wähle 2–6 Fotos desselben Raums aus verschiedenen Blickwinkeln. Sie werden direkt an den PC übertragen, nicht über einen Server gespeichert.</p>
+  <div class="row"><button class="primary" onclick="this.nextElementSibling.click()">Fotos auswählen</button><input id="sendPick" type="file" accept="image/*" multiple class="hidden"></div>
+  <p id="sendStatus"></p>
 </section>
 
 <section id="ar" class="screen">
@@ -107,6 +129,6 @@
 
 <div id="busy"><div id="busyText">…</div></div>
 
-<script type="module" src="app.js?v=15"></script>
+<script type="module" src="app.js?v=16"></script>
 </body>
 </html>

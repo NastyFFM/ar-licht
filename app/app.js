@@ -93,11 +93,12 @@ $('#mode').textContent = hasXR
   ? 'WebXR verfügbar: volles Tracking mit Tiefenkalibrierung.'
   : 'Kein WebXR (z. B. iOS Safari): Kamera-Modus mit Gyroskop, Position wird nicht getrackt.';
 $('#go').onclick = () => (hasXR ? startXR() : startFallback()).catch((e) => alert(e.message));
-$('#uploadStart').onchange = async (e) => {
+$('#uploadStart').onchange = (e) => uploadFiles(e.target.files);
+async function uploadFiles(files) {
   uploadMode = true;
   loadEstimator();
   busy('Fotos werden gelesen …');
-  for (const f of e.target.files) {
+  for (const f of files) {
     const img = await createImageBitmap(f); // applies EXIF orientation
     const s = Math.min(1, 1920 / Math.max(img.width, img.height));
     const c = Object.assign(document.createElement('canvas'), { width: Math.round(img.width * s), height: Math.round(img.height * s) });
@@ -105,7 +106,68 @@ $('#uploadStart').onchange = async (e) => {
     addPhoto(c, projFromF35(c.width, c.height, (await exifF35(f)) ?? DEFAULT_F35), new THREE.Matrix4(), []);
   }
   finishCapture().catch((err) => { busy(null); alert(err.message); });
-};
+}
+
+// ---------- phone -> PC handoff ----------
+// The PC shows a QR code with its WebRTC peer id; the phone opens ?send=<id>, picks photos and sends the original
+// files (EXIF intact) peer-to-peer. The public PeerJS broker only brokers the connection; photos do not pass through it.
+const PEERJS = 'https://cdn.jsdelivr.net/npm/peerjs@1.5.4/+esm';
+const sendTo = new URLSearchParams(location.search).get('send');
+if (sendTo) startSender(sendTo);
+else if (matchMedia('(pointer: fine)').matches) startReceiver(); // PC: offer the phone handoff
+
+async function startReceiver() {
+  const [{ Peer }, { default: qrcode }] = await Promise.all([import(PEERJS), import('https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/+esm')]);
+  const peer = new Peer();
+  peer.on('open', (id) => {
+    const url = new URL(location.href);
+    url.search = `?send=${id}`;
+    const qr = qrcode(0, 'M');
+    qr.addData(url.href);
+    qr.make();
+    $('#qr').innerHTML = qr.createSvgTag({ cellSize: 4, margin: 0, scalable: true });
+    $('#qr').title = url.href;
+    $('#handoff').classList.remove('hidden');
+  });
+  peer.on('error', (e) => console.warn('handoff', e.type));
+  peer.on('connection', (conn) => {
+    const files = [];
+    conn.on('open', () => ($('#handoffText').textContent = 'Handy verbunden – warte auf Fotos …'));
+    conn.on('data', (m) => {
+      if (m.file) {
+        files.push(new File([m.data], m.file, { type: m.type }));
+        $('#handoffText').textContent = `${files.length} Foto(s) empfangen …`;
+      } else if (m.done) {
+        conn.send({ got: files.length });
+        if (files.length === m.done && $('#start').classList.contains('show')) { peer.destroy(); uploadFiles(files); }
+      }
+    });
+  });
+}
+
+async function startSender(id) {
+  show('send');
+  const status = (t) => ($('#sendStatus').textContent = t);
+  const { Peer } = await import(PEERJS);
+  const peer = new Peer();
+  status('Verbinde mit dem PC …');
+  const conn = await new Promise((res, rej) => {
+    peer.on('error', (e) => rej(new Error(e.type === 'peer-unavailable' ? 'PC nicht erreichbar – QR-Code neu scannen.' : e.message)));
+    peer.on('open', () => { const c = peer.connect(id, { reliable: true }); c.on('open', () => res(c)); });
+  }).catch((e) => status(e.message));
+  if (!conn) return;
+  status('Verbunden. Fotos auswählen.');
+  conn.on('data', (m) => { if (m.got != null) status(`Fertig: ${m.got} Foto(s) am PC angekommen. Weiter geht's am PC.`); });
+  $('#sendPick').onchange = async (e) => {
+    const files = [...e.target.files];
+    for (const [i, f] of files.entries()) {
+      status(`Sende Foto ${i + 1}/${files.length} …`);
+      conn.send({ file: f.name, type: f.type, data: await f.arrayBuffer() });
+    }
+    conn.send({ done: files.length });
+    status('Übertragung läuft …');
+  };
+}
 
 function show(id) {
   document.querySelectorAll('.screen').forEach((s) => s.classList.toggle('show', s.id === id));
