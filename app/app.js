@@ -434,7 +434,13 @@ async function finishCapture() {
     p.mesh.visible = false;
     scene.add(p.mesh);
   }
-  if (uploadMode) { estimateUp(); if (photos.length > 1) { alignFloors(); alignFloors(); } } // second pass: the floor band shifts with the scale
+  if (uploadMode) estimateUp();
+  if (uploadMode && photos.length > 1) {
+    alignFloors(); alignFloors(); // second pass: the floor band shifts with the scale
+    busy('Tiefen werden abgeglichen …');
+    await new Promise((r) => setTimeout(r)); // let the busy text paint
+    refineDepth();
+  }
   estimateRoomYaw();
   // AR: the tracked wall gives the room's axis exactly; the yaw from depth normals can be off by many degrees,
   // and the angle lock would then turn the lamp away from the wall it was anchored to
@@ -489,19 +495,155 @@ function floorHeight(p) {
   const low = hs[Math.floor(hs.length * 0.1)] + 0.2; // floor = lowest horizontal surface; tables and shelves lie above
   return median(hs.filter((h) => h < low));
 }
+let floorRef = null;
+function rebuildMesh(p) {
+  scene.remove(p.mesh); p.mesh.geometry.dispose(); p.mesh.material.uniforms.map.value.dispose();
+  p.mesh = buildPhotoMesh(p); p.mesh.visible = false; scene.add(p.mesh);
+}
 function alignFloors() {
   const camH = (p) => new THREE.Vector3().setFromMatrixPosition(p.cam).dot(UP);
   const fl = photos.map(floorHeight), known = fl.filter((h) => h !== null);
   if (known.length < 2) return;
-  const ref = median(known);
+  const ref = floorRef = median(known);
   photos.forEach((p, i) => {
     if (fl[i] === null || camH(p) - fl[i] < 0.3) return;
     const s = THREE.MathUtils.clamp((camH(p) - ref) / (camH(p) - fl[i]), 0.6, 1.6); // ponytail: clamp guards a missed floor
     p.scale *= s;
-    scene.remove(p.mesh); p.mesh.geometry.dispose(); p.mesh.material.uniforms.map.value.dispose();
-    p.mesh = buildPhotoMesh(p); p.mesh.visible = false; scene.add(p.mesh);
+    rebuildMesh(p);
     console.info(`photo ${i}: floor ${fl[i].toFixed(2)} -> ${floorHeight(p)?.toFixed(2)} (target ${ref.toFixed(2)}, scale x${s.toFixed(2)})`);
   });
+}
+
+// Joint refinement, as in consistent video depth (Luo et al. 2020, Kopf et al. 2021): each photo gets a smooth GX x GY
+// grid of log depth factors, and each photo but 0 a small pose correction. Levenberg-Marquardt minimises
+//  - the 3D gap between both back-projections of every feature match (one spot in the room = one point),
+//  - floor samples off the common floor height,
+//  - grid roughness and a weak pull to 0, so depth only bends where the matches ask for it.
+function refineDepth() {
+  const act = photos.filter((p) => p.posed && p.feat);
+  if (!cvLib || act.length < 2 || floorRef === null) return;
+  const cv = cvLib, NG = GX * GY, LS = 0.5, LP = 0.1, KM = 0.05, KF = 0.03;
+  const rayOf = (p, u, v) => { const r = new THREE.Vector3(u * 2 - 1, 1 - v * 2, 0.5).applyMatrix4(p.proj.clone().invert()); return r.divideScalar(-r.z); };
+  const sample = (p, u, v) => { const d = depthAt(p, u, v); return d > 0.1 && d < 15 ? { p, c0: rayOf(p, u, v).multiplyScalar(d), w: gridW(u, v) } : null; };
+  const toPx = (p, f, X) => { const c = X.clone().applyMatrix4(p.cam.clone().invert()); if (c.z > -0.05) return null; const n = c.applyMatrix4(p.proj); return [(n.x + 1) / 2 * f.w, (1 - n.y) / 2 * f.h]; };
+  // matches: ratio test + epipolar check (b's pixel must lie near a's viewing ray seen from b), so depth errors don't reject them
+  const matches = [];
+  for (let i = 0; i < act.length; i++) for (let j = i + 1; j < act.length; j++) {
+    const a = act[i], b = act[j], fa = a.feat, fb = b.feat, bf = new cv.BFMatcher(cv.NORM_HAMMING), knn = new cv.DMatchVectorVector();
+    bf.knnMatch(fa.desc, fb.desc, knn, 2);
+    for (let k = 0; k < knn.size(); k++) {
+      const m = knn.get(k);
+      if (m.size() < 2 || m.get(0).distance > RATIO * m.get(1).distance) continue;
+      const pa = fa.pts[m.get(0).queryIdx], pb = fb.pts[m.get(0).trainIdx];
+      const sa = sample(a, pa.x / fa.w, pa.y / fa.h), sb = sample(b, pb.x / fb.w, pb.y / fb.h);
+      if (!sa || !sb) continue;
+      const e0 = toPx(b, fb, sa.c0.clone().multiplyScalar(0.5).applyMatrix4(a.cam)), e1 = toPx(b, fb, sa.c0.clone().multiplyScalar(2).applyMatrix4(a.cam));
+      if (!e0 || !e1) continue;
+      const dx = e1[0] - e0[0], dy = e1[1] - e0[1], t = THREE.MathUtils.clamp(((pb.x - e0[0]) * dx + (pb.y - e0[1]) * dy) / (dx * dx + dy * dy || 1), 0, 1);
+      if (Math.hypot(pb.x - e0[0] - t * dx, pb.y - e0[1] - t * dy) < 8) matches.push([sa, sb]);
+    }
+    bf.delete(); knn.delete();
+  }
+  // floor samples: mesh vertices facing up near the common floor height
+  const floors = [];
+  for (const p of act) {
+    const a = p.mesh.geometry.attributes, gw = 160, gh = Math.round(gw * p.h / p.w), n = new THREE.Vector3(), x = new THREE.Vector3(), cand = [];
+    for (let k = 0; k < a.normal.count; k++)
+      if (n.fromBufferAttribute(a.normal, k).dot(UP) > 0.9 && Math.abs(x.fromBufferAttribute(a.position, k).dot(UP) - floorRef) < 0.15) cand.push(k);
+    for (let q = 0; q < cand.length; q += Math.max(1, Math.floor(cand.length / 200))) {
+      const k = cand[q], s0 = sample(p, (k % (gw + 1)) / gw, 1 - Math.floor(k / (gw + 1)) / gh);
+      if (s0) floors.push(s0);
+    }
+  }
+  if (matches.length < 30) return console.warn('refine: only', matches.length, 'matches');
+  // parameters: per photo NG grid values, then (not photo 0) rotation w and translation t about its camera centre
+  let P = 0;
+  for (const [i, p] of act.entries()) { p.grid = new Float64Array(NG); p.gi = P; p.pi = i ? P + NG : -1; P += NG + (i ? 6 : 0); }
+  const H = new Float64Array(P * P), g = new Float64Array(P);
+  const C = new Map();
+  const point = (s) => { // world point + Jacobian rows (per axis: [[param, d]])
+    const p = s.p, e = Math.exp(s.w.reduce((acc, [k, w]) => acc + p.grid[k] * w, 0));
+    const X = s.c0.clone().multiplyScalar(e).applyMatrix4(p.cam), v = X.clone().sub(C.get(p));
+    const J = [[], [], []], vv = [v.x, v.y, v.z];
+    for (const [k, w] of s.w) for (let c = 0; c < 3; c++) J[c].push([p.gi + k, vv[c] * w]);
+    if (p.pi >= 0) {
+      const cr = [[0, -v.z, v.y], [v.z, 0, -v.x], [-v.y, v.x, 0]]; // e_a x v, per a; row c = component
+      for (let a = 0; a < 3; a++) for (let c = 0; c < 3; c++) { if (cr[a][c]) J[c].push([p.pi + a, cr[a][c]]); if (a === c) J[c].push([p.pi + 3 + a, 1]); }
+    }
+    return { X, J };
+  };
+  const row = (J, r, wt, build) => {
+    if (!build) return;
+    for (const [a, ja] of J) { g[a] += wt * ja * r; for (const [b, jb] of J) H[a * P + b] += wt * ja * jb; }
+  };
+  const huber = (n, k) => (n < k ? n * n : 2 * k * n - k * k);
+  const system = (build) => {
+    if (build) { H.fill(0); g.fill(0); }
+    act.forEach((p) => C.set(p, new THREE.Vector3().setFromMatrixPosition(p.cam)));
+    let cost = 0;
+    for (const [sa, sb] of matches) {
+      const A = point(sa), B = point(sb), r = A.X.clone().sub(B.X), n = r.length(), wt = n < KM ? 1 : KM / n;
+      cost += huber(n, KM);
+      [r.x, r.y, r.z].forEach((rc, c) => row([...A.J[c], ...B.J[c].map(([k, d]) => [k, -d])], rc, wt, build));
+    }
+    for (const s of floors) {
+      const A = point(s), r = A.X.dot(UP) - floorRef, wt = Math.abs(r) < KF ? 1 : KF / Math.abs(r), J = new Map();
+      cost += huber(Math.abs(r), KF);
+      [UP.x, UP.y, UP.z].forEach((u, c) => A.J[c].forEach(([k, d]) => J.set(k, (J.get(k) ?? 0) + u * d)));
+      row([...J], r, wt, build);
+    }
+    for (const p of act) for (let y = 0; y < GY; y++) for (let x = 0; x < GX; x++) {
+      const k = y * GX + x;
+      for (const nb of [x + 1 < GX ? k + 1 : -1, y + 1 < GY ? k + GX : -1]) if (nb >= 0) {
+        const r = LS * (p.grid[k] - p.grid[nb]); cost += r * r;
+        row([[p.gi + k, LS], [p.gi + nb, -LS]], r, 1, build);
+      }
+      cost += (LP * p.grid[k]) ** 2;
+      row([[p.gi + k, LP]], LP * p.grid[k], 1, build);
+    }
+    return cost;
+  };
+  const gaps = () => { act.forEach((p) => C.set(p, new THREE.Vector3().setFromMatrixPosition(p.cam))); return [median(matches.map(([a, b]) => point(a).X.distanceTo(point(b).X))), median(floors.map((s) => Math.abs(point(s).X.dot(UP) - floorRef)))].map((v) => (v * 100).toFixed(1) + ' cm'); };
+  const before = gaps();
+  let cost = system(true), lambda = 1e-3;
+  for (let it = 0; it < 25 && lambda < 1e4; it++) {
+    const A = H.slice();
+    for (let k = 0; k < P; k++) A[k * P + k] += lambda * H[k * P + k] + 1e-9;
+    const dx = solveLinear(A, g.map((v) => -v), P);
+    const saved = act.map((p) => [p.grid.slice(), p.cam.clone()]);
+    for (const p of act) {
+      for (let k = 0; k < NG; k++) p.grid[k] = THREE.MathUtils.clamp(p.grid[k] + dx[p.gi + k], -0.5, 0.5);
+      if (p.pi < 0) continue;
+      const w = new THREE.Vector3(dx[p.pi], dx[p.pi + 1], dx[p.pi + 2]), ang = w.length(), c = new THREE.Vector3().setFromMatrixPosition(p.cam);
+      const M = new THREE.Matrix4().makeTranslation(-c.x, -c.y, -c.z);
+      if (ang > 0) M.premultiply(new THREE.Matrix4().makeRotationAxis(w.divideScalar(ang), ang));
+      M.premultiply(new THREE.Matrix4().makeTranslation(c.x + dx[p.pi + 3], c.y + dx[p.pi + 4], c.z + dx[p.pi + 5]));
+      p.cam.premultiply(M);
+    }
+    const c2 = system(false);
+    if (c2 < cost) { cost = system(true); lambda = Math.max(1e-6, lambda / 3); }
+    else { act.forEach((p, i) => { p.grid.set(saved[i][0]); p.cam.copy(saved[i][1]); }); lambda *= 10; }
+  }
+  console.info(`refine: ${matches.length} matches, ${floors.length} floor samples; match gap ${before[0]} -> ${gaps()[0]}, floor gap ${before[1]} -> ${gaps()[1]}`);
+  act.forEach(rebuildMesh);
+}
+// dense Gaussian elimination with partial pivoting; n is a few hundred at most
+function solveLinear(A, b, n) {
+  for (let c = 0; c < n; c++) {
+    let piv = c;
+    for (let r = c + 1; r < n; r++) if (Math.abs(A[r * n + c]) > Math.abs(A[piv * n + c])) piv = r;
+    if (piv !== c) { for (let k = 0; k < n; k++) [A[c * n + k], A[piv * n + k]] = [A[piv * n + k], A[c * n + k]]; [b[c], b[piv]] = [b[piv], b[c]]; }
+    const d = A[c * n + c] || 1e-12;
+    for (let r = c + 1; r < n; r++) {
+      const f = A[r * n + c] / d;
+      if (!f) continue;
+      for (let k = c; k < n; k++) A[r * n + k] -= f * A[c * n + k];
+      b[r] -= f * b[c];
+    }
+  }
+  const x = new Float64Array(n);
+  for (let r = n - 1; r >= 0; r--) { let s = b[r]; for (let k = r + 1; k < n; k++) s -= A[r * n + k] * x[k]; x[r] = s / (A[r * n + r] || 1e-12); }
+  return x;
 }
 
 // Angle lock: lamps snap to the room's axes in steps of SNAP_DEG (0 = follow the wall normal freely), so a bumpy
@@ -570,7 +712,14 @@ const depthAt = (p, u, v, arr = p.depth) => { // u,v in [0,1], v=0 top; metres i
   const fx = THREE.MathUtils.clamp(u, 0, 1) * (p.dw - 1), fy = THREE.MathUtils.clamp(v, 0, 1) * (p.dh - 1);
   const x = Math.min(p.dw - 2, Math.floor(fx)), y = Math.min(p.dh - 2, Math.floor(fy)), ax = fx - x, ay = fy - y, i = y * p.dw + x;
   const top = arr[i] * (1 - ax) + arr[i + 1] * ax, bot = arr[i + p.dw] * (1 - ax) + arr[i + p.dw + 1] * ax;
-  return (top * (1 - ay) + bot * ay) * p.scale;
+  return (top * (1 - ay) + bot * ay) * p.scale * (p.grid ? Math.exp(gridW(u, v).reduce((s, [k, w]) => s + p.grid[k] * w, 0)) : 1);
+};
+// per-photo depth correction: log factors on a coarse GX x GY grid over the image, bilinear in between (see refineDepth)
+const GX = 8, GY = 6;
+const gridW = (u, v) => {
+  const fx = THREE.MathUtils.clamp(u, 0, 1) * (GX - 1), fy = THREE.MathUtils.clamp(v, 0, 1) * (GY - 1);
+  const x = Math.min(GX - 2, Math.floor(fx)), y = Math.min(GY - 2, Math.floor(fy)), ax = fx - x, ay = fy - y, k = y * GX + x;
+  return [[k, (1 - ax) * (1 - ay)], [k + 1, ax * (1 - ay)], [k + GX, (1 - ax) * ay], [k + GX + 1, ax * ay]];
 };
 
 // The model already outputs metres; in AR, nudge each photo's scale to the tracked anchor + centre hit.
