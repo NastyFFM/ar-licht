@@ -55,7 +55,8 @@
   #panel h2 { font-size:.8rem; font-weight:600; color:var(--fg); margin:0 0 .2em; }
   #panel label { display:grid; grid-template-columns:7.2em 1fr auto; gap:.6em; align-items:center; font-size:.85em; color:var(--mut); }
   #panel output { font-variant-numeric:tabular-nums; color:var(--fg); min-width:3.6em; text-align:right; }
-  #panel select { background:#22252c; color:var(--fg); border:1px solid rgba(255,255,255,.12); border-radius:8px; padding:.35em .5em; font:inherit; }
+  .res { display:flex; flex-wrap:wrap; gap:.4em .8em; align-items:center; margin-top:1.4em; color:var(--mut); font-size:.9em; }
+  #panel select, .res select { background:#22252c; color:var(--fg); border:1px solid rgba(255,255,255,.12); border-radius:8px; padding:.35em .5em; font:inherit; }
   .group { display:grid; gap:.7em; }
   input[type=range] { width:100%; accent-color:var(--acc); }
   .props-head { display:flex; justify-content:space-between; align-items:center; }
@@ -118,6 +119,13 @@
     <button id="go" class="primary">AR starten</button>
     <button onclick="this.nextElementSibling.click()">Fotos hochladen</button><input id="uploadStart" type="file" accept="image/*" multiple class="hidden">
   </div>
+  <label class="res"><span>Tiefenauflösung</span>
+    <select id="depthRes" aria-label="Auflösung der KI-Tiefenkarte">
+      <option value="266">Niedrig: 350 × 266 Tiefenpunkte (4:3), schnell</option>
+      <option value="518" selected>Mittel: 686 × 518 Tiefenpunkte (4:3), Standard</option>
+      <option value="770">Hoch: 1022 × 770 Tiefenpunkte (4:3), langsam</option>
+    </select>
+  </label>
   <button id="example" class="example"><img src="examples/thumb.jpg" alt="" width="120" height="68"><span><b>Beispielraum ausprobieren</b>Wohnzimmer mit 3 Fotos, ohne eigene Bilder</span></button>
   <div id="handoff" class="hidden">
     <div class="qr" id="qr" role="img" aria-label="QR-Code: Fotos vom Handy senden"></div>
@@ -164,6 +172,7 @@
         </select>
       </label>
       <label class="check" title="Nach dem Drehen um die Leuchte zurück in das nächste Foto fliegen"><input id="snapView" type="checkbox" checked><span>Ansicht rastet in Fotos ein</span></label>
+      <label class="check" title="Leuchte in jedem Foto auf dessen eigene Wand schieben: liegt pro Foto genauer, kann aber zwischen Fotos springen"><input id="lampFit" type="checkbox" checked><span>Leuchte pro Foto anpassen</span></label>
     </div>
     <div class="group hidden" id="props">
       <div class="props-head"><h2>Leuchte</h2><button id="closeProps" aria-label="Leuchten-Einstellungen schließen">×</button></div>
@@ -180,6 +189,6 @@
 
 <div id="busy"><div id="busyText">…</div></div>
 
-<script type="module" src="app.js?v=40"></script>
+<script type="module" src="app.js?v=41"></script>
 </body>
 </html>

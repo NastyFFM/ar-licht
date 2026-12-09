@@ -402,6 +402,10 @@ function addPhoto(canvas, proj, cam, calib) {
 }
 
 // ---------- depth + reconstruction ----------
+// depth map short side -> mesh columns: a finer depth map only shows with a finer mesh (GPU cost grows with the square)
+const MESH_W = { 266: 120, 518: 160, 770: 240 };
+$('#depthRes').value = localStorage.getItem('depthRes') ?? '518';
+$('#depthRes').onchange = (e) => localStorage.setItem('depthRes', e.target.value);
 async function finishCapture() {
   if (!photos.length) return show('start');
   aligned = false;
@@ -411,13 +415,17 @@ async function finishCapture() {
   const est = await loadEstimator();
   for (const [i, p] of photos.entries()) {
     busy(`Tiefe wird berechnet … ${i + 1}/${photos.length}`);
-    const s = Math.min(1, 640 / Math.max(p.w, p.h));
+    // short side = S, so the processor (keep_aspect_ratio, multiple of 14) barely rescales: depth map ≈ photo shape at S
+    const S = +$('#depthRes').value, s = S / Math.min(p.w, p.h);
+    (est.processor.image_processor ?? est.processor).size = { width: S, height: S };
+    p.gw = MESH_W[S] ?? 160;
     const small = Object.assign(document.createElement('canvas'), { width: Math.round(p.w * s), height: Math.round(p.h * s) });
     small.getContext('2d').drawImage(p.canvas, 0, 0, small.width, small.height);
     const url = URL.createObjectURL(await new Promise((r) => small.toBlob(r, 'image/jpeg', 0.9)));
     const { predicted_depth: d } = await est(url);
     URL.revokeObjectURL(url);
     [p.dh, p.dw] = d.dims.slice(-2);
+    console.info(`photo ${i}: depth ${p.dw} x ${p.dh}`);
     p.depth = Float32Array.from(d.data);
     blur(p.depth, p.dw, p.dh, 3);
     // normals come from a much smoother copy: under grazing wall-washer light every tiny depth bump becomes a visible blotch
@@ -620,7 +628,7 @@ function refineDepth() {
   // floor samples: mesh vertices facing up near the common floor height
   const floors = [];
   for (const p of act) {
-    const a = p.mesh.geometry.attributes, gw = 160, gh = Math.round(gw * p.h / p.w), n = new THREE.Vector3(), x = new THREE.Vector3(), cand = [];
+    const a = p.mesh.geometry.attributes, gw = p.gw, gh = Math.round(gw * p.h / p.w), n = new THREE.Vector3(), x = new THREE.Vector3(), cand = [];
     for (let k = 0; k < a.normal.count; k++)
       if (n.fromBufferAttribute(a.normal, k).dot(UP) > 0.9 && Math.abs(x.fromBufferAttribute(a.position, k).dot(UP) - floorRef) < 0.15) cand.push(k);
     for (let q = 0; q < cand.length; q += Math.max(1, Math.floor(cand.length / 200))) {
@@ -953,7 +961,7 @@ void main(){
 }`;
 
 function buildPhotoMesh(p) {
-  const gw = 160, gh = Math.round(gw * p.h / p.w);
+  const gw = p.gw ?? 160, gh = Math.round(gw * p.h / p.w);
   const N = (gw + 1) * (gh + 1);
   const pos = new Float32Array(N * 3), posN = new Float32Array(N * 3), nrm = new Float32Array(N * 3), uv = new Float32Array(N * 2), idx = [];
   const invP = p.proj.clone().invert(), ray = new THREE.Vector3(), v = new THREE.Vector3();
@@ -1155,8 +1163,9 @@ function snapped(l, p) {
   const obj = new THREE.Object3D();
   const ln = snapNormal(l.n);
   orient(obj, l.pos, ln); // the lamp as placed
-  // after the joint refinement all meshes share one room (gaps of a few cm): the lamp stays where it was put in every photo
-  if (aligned) { l.snap.set(p, (s = { pos: obj.position.clone(), q: obj.quaternion.clone() })); return s; }
+  // after the joint refinement all meshes share one room (gaps of a few cm): optionally the lamp stays exactly where it
+  // was put in every photo (no jumps), else it is fitted to each photo's own surface (closer per photo, may jump a little)
+  if (aligned && !$('#lampFit').checked) { l.snap.set(p, (s = { pos: obj.position.clone(), q: obj.quaternion.clone() })); return s; }
   const o = new THREE.Vector3().setFromMatrixPosition(p.cam);
   // The depth model is off by different amounts in every photo, so 3D positions carry over only roughly. The wall
   // does better: its pixels map between photos through a plane homography. Map the lamp's pixel and a pixel 15 cm
@@ -1292,6 +1301,7 @@ $('#kelvin').oninput = (e) => { lamps[0].kelvin = +e.target.value; rebuildLamp(l
 $('#power').oninput = (e) => { lamps[0].power = +e.target.value; syncPanel(); };
 for (const k of ['angle', 'range', 'soft']) $('#' + k).oninput = (e) => { lamps[0][k] = +e.target.value; syncPanel(); };
 $('#snap').onchange = (e) => { SNAP_DEG = +e.target.value; lamps.forEach((l) => l.snap.clear()); };
+$('#lampFit').onchange = () => lamps.forEach((l) => l.snap.clear());
 $('#amb').oninput = (e) => { lightUniforms.amb.value = +e.target.value; };
 $('#closeProps').onclick = () => selectLamp(null);
 $('#del').onclick = () => { lamps.splice(0).forEach((l) => l.group.removeFromParent()); selectLamp(null); };
