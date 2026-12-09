@@ -404,6 +404,7 @@ function addPhoto(canvas, proj, cam, calib) {
 // ---------- depth + reconstruction ----------
 async function finishCapture() {
   if (!photos.length) return show('start');
+  aligned = false;
   if (anchorMarker) scene.remove(anchorMarker);
   reticle.visible = false;
   busy('KI-Tiefenmodell wird geladen …');
@@ -566,7 +567,7 @@ function floorHeight(p) {
   const low = hs[Math.floor(hs.length * 0.1)] + 0.2; // floor = lowest horizontal surface; tables and shelves lie above
   return median(hs.filter((h) => h < low));
 }
-let floorRef = null;
+let floorRef = null, aligned = false; // aligned: refineDepth made the photos' meshes coincide
 function rebuildMesh(p) {
   scene.remove(p.mesh); p.mesh.geometry.dispose(); p.mesh.material.uniforms.map.value.dispose();
   p.mesh = buildPhotoMesh(p); p.mesh.visible = false; scene.add(p.mesh);
@@ -714,6 +715,7 @@ function refineDepth() {
     if (c2 < cost) { cost = system(true); lambda = Math.max(1e-6, lambda / 3); }
     else { act.forEach((p, i) => { p.grid.set(saved[i][0]); p.cam.copy(saved[i][1]); }); walls.forEach((w, i) => (w.d = savedD[i])); lambda *= 10; }
   }
+  aligned = true;
   console.info(`refine: ${matches.length} matches, ${floors.length} floor samples; match gap ${before[0]} -> ${gaps()[0]}, floor gap ${before[1]} -> ${gaps()[1]}; ${walls.length} walls, wall gap ${before[2]} -> ${gaps()[2]}`);
   act.forEach(rebuildMesh);
 }
@@ -1144,8 +1146,8 @@ function renderBlend(from, to, f, lampArgs) {
 const ring = new THREE.Mesh(new THREE.RingGeometry(0.16, 0.18, 48), new THREE.MeshBasicMaterial({ color: 0xf08a1c, depthTest: false, transparent: true }));
 ring.renderOrder = 10;
 
-// Each photo has its own depth estimate, so the same wall sits a few cm apart between photos.
-// A lamp keeps one world position, but in every photo it is pushed along that camera's ray onto the photo's own surface.
+// Without the joint refinement (AR, a single photo, too few matches) each photo has its own depth, so the same wall
+// sits a few cm apart between photos. A lamp keeps one world position, but in every photo it is pushed along that camera's ray onto the photo's own surface.
 const SNAP_MAX = 0.4; // m; a surface this much *in front* of the lamp is an occluder (e.g. a chair), so keep the lamp behind it
 function snapped(l, p) {
   let s = l.snap.get(p);
@@ -1153,6 +1155,8 @@ function snapped(l, p) {
   const obj = new THREE.Object3D();
   const ln = snapNormal(l.n);
   orient(obj, l.pos, ln); // the lamp as placed
+  // after the joint refinement all meshes share one room (gaps of a few cm): the lamp stays where it was put in every photo
+  if (aligned) { l.snap.set(p, (s = { pos: obj.position.clone(), q: obj.quaternion.clone() })); return s; }
   const o = new THREE.Vector3().setFromMatrixPosition(p.cam);
   // The depth model is off by different amounts in every photo, so 3D positions carry over only roughly. The wall
   // does better: its pixels map between photos through a plane homography. Map the lamp's pixel and a pixel 15 cm
