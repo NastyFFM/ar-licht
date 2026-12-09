@@ -1083,8 +1083,12 @@ function orbitPivot() {
     .intersectObject(photos[current].mesh)[0];
   return hit ? hit.point : camera.position.clone().add(new THREE.Vector3(0, 0, -3).applyQuaternion(camera.quaternion));
 }
+// the lamp's pivot (its origin) as the view mix (a, b, f) shows it
+const lampPivot = (l, { a, b, f }) => snapped(l, a).pos.clone().lerp(snapped(l, b).pos, f);
 function orbitBy(dx, dy) {
-  const { pivot } = orbit, W = renderer.domElement.clientWidth;
+  const l = selected || lamps[0], W = renderer.domElement.clientWidth;
+  const mix = free || { a: photos[current], b: photos[current], f: 0 };
+  const pivot = l ? lampPivot(l, mix) : orbit.pivot; // always the lamp's pivot as currently shown, not where the drag began
   const yaw = new THREE.Quaternion().setFromAxisAngle(UP, -dx / W * Math.PI / 2);
   const right = new THREE.Vector3(1, 0, 0).applyQuaternion(camera.quaternion);
   let pitch = new THREE.Quaternion().setFromAxisAngle(right, -dy / W * Math.PI / 2);
@@ -1094,6 +1098,7 @@ function orbitBy(dx, dy) {
   camera.position.sub(pivot).applyQuaternion(rot).add(pivot);
   camera.quaternion.premultiply(rot);
   free = photoMix();
+  if (l) camera.position.add(lampPivot(l, free).sub(pivot)); // the new mix moves the lamp a little: follow it, so it stays put on screen
   const m = new THREE.Matrix4();
   for (let k = 0; k < 16; k++) m.elements[k] = THREE.MathUtils.lerp(free.a.proj.elements[k], free.b.proj.elements[k], free.f);
   setProjection(m);
