@@ -753,10 +753,12 @@ function goTo(i, animate = true) {
     const { pos, q } = poseOf(to);
     camera.position.copy(pos); camera.quaternion.copy(q); setProjection(to.proj);
     to.mesh.visible = true;
+    zoomK = 1;
   } else {
     const fromPhoto = f0 === 0 && camera.position.distanceTo(poseOf(from).pos) < 1e-4;
-    flight = { from, to, f0, start: start || { a: from, b: from, f: 0 }, pull: fromPhoto ? 0.5 : 0, a: { pos: camera.position.clone(), q: camera.quaternion.clone() },
-      pa: camera.projectionMatrix.clone(), b: poseOf(to), t0: performance.now(), e: 0 };
+    const { b, end } = zoomedPose(to);
+    flight = { from, to, f0, start: start || mixOf(from), end, pull: fromPhoto && zoomK === 1 ? 0.5 : 0, a: { pos: camera.position.clone(), q: camera.quaternion.clone() },
+      pa: camera.projectionMatrix.clone(), pb: mixProj(end), b, t0: performance.now(), e: 0 };
   }
   current = i;
   document.querySelectorAll('#thumbs img').forEach((img, k) => img.classList.toggle('on', k === i));
@@ -771,10 +773,10 @@ function updateFlight() {
   camera.position.lerpVectors(a.pos, b.pos, e)
     .add(new THREE.Vector3(0, 0, pull * Math.sin(Math.PI * e)).applyQuaternion(camera.quaternion)); // pull back mid-flight for a sense of space
   const m = new THREE.Matrix4();
-  for (let k = 0; k < 16; k++) m.elements[k] = THREE.MathUtils.lerp(pa.elements[k], to.proj.elements[k], e);
+  for (let k = 0; k < 16; k++) m.elements[k] = THREE.MathUtils.lerp(pa.elements[k], flight.pb.elements[k], e);
   setProjection(m);
   flight.e = e;
-  if (t === 1) { from.mesh.visible = false; flight = null; }
+  if (t === 1) { from.mesh.visible = false; free = zoomK === 1 ? null : flight.end; flight = null; } // zoomed: stays an in-between view
 }
 
 function buildThumbs() {
@@ -793,25 +795,29 @@ function editorFrame() {
   updateFlight();
   camera.updateMatrixWorld();
   if (flight) {
-    const { from, to, f0, e, start } = flight;
-    return renderBlend(from, to, f0 + (1 - f0) * THREE.MathUtils.smoothstep(e, 0.1, 0.9), [start.a, start.b, start.f, to, e]);
+    const { from, to, f0, e, start, end } = flight;
+    return renderBlend(from, to, f0 + (1 - f0) * THREE.MathUtils.smoothstep(e, 0.1, 0.9), [start, end, e]);
   }
-  if (free) return renderBlend(free.a, free.b, free.f, [free.a, free.b, free.f]);
-  setLamps(photos[current]);
+  if (free) return renderBlend(free.a, free.b, free.f, [free]);
+  setLamps(mixOf(photos[current]));
   renderer.render(scene, camera);
 }
 
-// lamps (meshes + light uniforms) as they sit in photo p
-// Lamp pose between photos: f of the way from its spot in p to its spot in q, then e of the way on to its spot in dest.
-// Both renderings of a blend get the same pose, and it follows the view's weights continuously, so it never jumps.
-function setLamps(p, q = p, f = 0, dest = null, e = 0) {
+// A view mix { a, b, f }: photo b weighs f against photo a. mixOf(p) is photo p alone.
+const mixOf = (p) => ({ a: p, b: p, f: 0 });
+const mixProj = ({ a, b, f }) => { const m = new THREE.Matrix4(); for (let k = 0; k < 16; k++) m.elements[k] = THREE.MathUtils.lerp(a.proj.elements[k], b.proj.elements[k], f); return m; };
+// Lamps (meshes + light uniforms) as mix m0 shows them, e of the way on to how mix m1 shows them.
+// Each mix puts the lamp f of the way between its spots in its two photos. Both renderings of a blend get the same
+// pose, and it follows the view's weights continuously, so it never jumps.
+function setLamps(m0, m1 = m0, e = 0) {
   const u = lightUniforms;
   u.nL.value = lamps.length;
   lamps.forEach((l, i) => {
-    const def = LAMPS[l.kind], g = l.group, s = snapped(l, p), t = snapped(l, q);
-    g.position.lerpVectors(s.pos, t.pos, f);
-    g.quaternion.slerpQuaternions(s.q, t.q, f);
-    if (dest) { const r = snapped(l, dest); g.position.lerp(r.pos, e); g.quaternion.slerp(r.q, e); }
+    const def = LAMPS[l.kind], g = l.group;
+    const pose = ({ a, b, f }) => { const s = snapped(l, a), t = snapped(l, b); return { pos: s.pos.clone().lerp(t.pos, f), q: s.q.clone().slerp(t.q, f) }; };
+    const p0 = pose(m0), p1 = pose(m1);
+    g.position.lerpVectors(p0.pos, p1.pos, e);
+    g.quaternion.slerpQuaternions(p0.q, p1.q, e);
     g.updateMatrixWorld();
     u.lPos.value[i].fromArray(def.emit).applyMatrix4(g.matrixWorld);
     u.lDir.value[i].set(0, def.floor ? 0 : 1, def.floor ? 1 : 0).applyQuaternion(g.quaternion);
@@ -1063,11 +1069,11 @@ function surfaceAt(x, y) {
 // to it (the same blend as a flight), so the lamp stays put while the room comes from the best-fitting photos.
 // With "Einrasten" on, letting go flies to the nearest photo; off, the camera stays where it was left.
 let free = null, orbit = null; // free: { a, b, f } photo mix of an off-photo view; orbit: active drag
-function photoMix() {
-  const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion);
+function photoMix(at = camera.position, rot = camera.quaternion) {
+  const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(rot);
   const d = photos.map((p) => {
     const { pos, q } = poseOf(p);
-    return { p, d: pos.distanceTo(camera.position) + 1.5 * fwd.angleTo(new THREE.Vector3(0, 0, -1).applyQuaternion(q)) };
+    return { p, d: pos.distanceTo(at) + 1.5 * fwd.angleTo(new THREE.Vector3(0, 0, -1).applyQuaternion(q)) };
   }).sort((x, y) => x.d - y.d);
   if (d.length < 2) return { a: d[0].p, b: d[0].p, f: 0 };
   // weights 1/d - 1/d3: the second photo fades to zero just as a third one catches up with it, so the mix (and with it
@@ -1104,6 +1110,8 @@ function zoomBy(k) {
   const l = selected || lamps[0];
   const pivot = l ? lampPivot(l, free || { a: photos[current], b: photos[current], f: 0 }) : orbitPivot();
   const v = camera.position.clone().sub(pivot), d = THREE.MathUtils.clamp(v.length() * k, 0.3, 12);
+  zoomK *= d / v.length();
+  if (Math.abs(zoomK - 1) < 0.03) zoomK = 1; // back at photo distance: flights land exactly in the photo again
   camera.position.copy(pivot).addScaledVector(v.normalize(), d);
   viewMoved(l, pivot);
 }
@@ -1111,9 +1119,19 @@ function zoomBy(k) {
 function viewMoved(l, pivot) {
   free = photoMix();
   if (l) camera.position.add(lampPivot(l, free).sub(pivot)); // the new mix moves the lamp a little: follow it, so it stays put on screen
-  const m = new THREE.Matrix4();
-  for (let k = 0; k < 16; k++) m.elements[k] = THREE.MathUtils.lerp(free.a.proj.elements[k], free.b.proj.elements[k], free.f);
-  setProjection(m);
+  setProjection(mixProj(free));
+}
+// Zoom survives snapping and photo changes: zoomK is the distance to the lamp relative to the photo's own.
+// A flight to photo p ends on p's line of sight to the lamp at that zoom, as the in-between view (mix) found there.
+let zoomK = 1;
+function zoomedPose(p) {
+  const l = selected || lamps[0], b = poseOf(p);
+  if (zoomK === 1 || !l) return { b, end: mixOf(p) };
+  const pivot = lampPivot(l, mixOf(p));
+  b.pos.sub(pivot).multiplyScalar(zoomK).add(pivot);
+  const end = photoMix(b.pos, b.q);
+  b.pos.add(lampPivot(l, end).sub(pivot)); // same lamp-follow as while orbiting
+  return { b, end };
 }
 function snapToNearest() { if (free) goTo(photos.indexOf(free.f > 0.5 ? free.b : free.a)); }
 
