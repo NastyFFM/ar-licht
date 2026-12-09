@@ -1051,7 +1051,7 @@ function updateFlight() {
   for (let k = 0; k < 16; k++) m.elements[k] = THREE.MathUtils.lerp(pa.elements[k], flight.pb.elements[k], e);
   setProjection(m);
   flight.e = e;
-  if (t === 1) { from.mesh.visible = false; free = zoomK === 1 ? null : flight.end; flight = null; } // zoomed: stays an in-between view
+  if (t === 1) { if (from !== to) from.mesh.visible = false; free = zoomK === 1 ? null : flight.end; flight = null; } // zoomed: stays an in-between view
 }
 
 function buildThumbs() {
