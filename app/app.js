@@ -424,6 +424,7 @@ async function finishCapture() {
     for (let k = 0; k < 3; k++) blurEdge(p.depthN, p.dw, p.dh, 10, 0.04);
   }
   if (anchor) photos.forEach(calibrate);
+  if (uploadMode) photos.forEach(selfCalibrate);
   if (uploadMode && photos.length > 1) {
     busy('Kamerapositionen werden berechnet …');
     await registerPhotos();
@@ -442,6 +443,7 @@ async function finishCapture() {
     refineDepth();
   }
   estimateRoomYaw();
+  photos.forEach((p, i) => p.planes && console.info(`photo ${i} final: planes ${rectError(p, p.planes)?.toFixed(1)}° off`)); // incl. refine grid
   // AR: the tracked wall gives the room's axis exactly; the yaw from depth normals can be off by many degrees,
   // and the angle lock would then turn the lamp away from the wall it was anchored to
   if (anchor && isWall(anchor.normal)) roomX.copy(anchor.normal).projectOnPlane(UP).normalize();
@@ -482,6 +484,74 @@ function estimateUp() {
   }
   UP.copy(est);
   console.info('up', UP.toArray().map((v) => v.toFixed(3)).join(' '));
+}
+
+// Rooms are boxes: floor ⟂ walls, walls at 90° or parallel. A wrong focal length (EXIF missing, crop, zoom) or a depth
+// offset in the model skews every photo a little, and the errors add up across photos. So per photo: find the big
+// planes (RANSAC), then grid-search the focal factor k and depth offset b that make those planes most rectangular.
+const planeNormal = (P) => { // least-squares plane normal: smallest eigenvector of the covariance (power iteration on tr*I - C)
+  const m = P.reduce((s, x) => s.add(x), new THREE.Vector3()).divideScalar(P.length), C = new Array(9).fill(0);
+  for (const x of P) { const d = [x.x - m.x, x.y - m.y, x.z - m.z]; for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) C[r * 3 + c] += d[r] * d[c]; }
+  const tr = C[0] + C[4] + C[8], A = C.map((v, k) => (k % 4 === 0 ? tr : 0) - v), n = new THREE.Vector3(0.3, 0.8, 0.5);
+  for (let k = 0; k < 60; k++) n.set(A[0] * n.x + A[1] * n.y + A[2] * n.z, A[3] * n.x + A[4] * n.y + A[5] * n.z, A[6] * n.x + A[7] * n.y + A[8] * n.z).normalize();
+  return { n, m };
+};
+function photoPlanes(p) { // up to 4 planes, each a list of [u, v] samples
+  const W = 64, Hh = Math.round(W * p.h / p.w), uv = [], P = [];
+  for (let j = 0; j <= Hh; j++) for (let i = 0; i <= W; i++) uv.push([i / W, j / Hh]);
+  const pts = (k, b) => uv.map(([u, v]) => camPoint(p, u, v, k, b));
+  let left = uv.map((_, i) => i), X = pts(1, 0), seed = 7;
+  const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
+  const planes = [];
+  for (let r = 0; r < 4; r++) {
+    let best = [];
+    for (let it = 0; it < 400; it++) {
+      const [a, b, c] = [0, 1, 2].map(() => X[left[Math.floor(rnd() * left.length)]]);
+      const n = b.clone().sub(a).cross(c.clone().sub(a));
+      if (n.lengthSq() < 1e-8) continue;
+      n.normalize();
+      const inl = left.filter((i) => Math.abs(n.dot(X[i].clone().sub(a))) < 0.015 * -X[i].z + 0.01);
+      if (inl.length > best.length) best = inl;
+    }
+    if (best.length < uv.length * 0.06) break;
+    const { n, m } = planeNormal(best.map((i) => X[i]));
+    best = left.filter((i) => Math.abs(n.dot(X[i].clone().sub(m))) < 0.015 * -X[i].z + 0.01);
+    planes.push(best.map((i) => uv[i]));
+    const set = new Set(best); left = left.filter((i) => !set.has(i));
+  }
+  return planes;
+}
+const camPoint = (p, u, v, k = 1, b = 0) => {
+  const d = Math.max(0.1, depthAt(p, u, v, p.depthN) + b), e = p.proj.elements;
+  return new THREE.Vector3((2 * u - 1) / (e[0] * k) * d, (1 - 2 * v) / (e[5] * k) * d, -d);
+};
+// weighted mean deviation (degrees) of all plane pairs from the nearest of 0° / 90°
+function rectError(p, planes, k = 1, b = 0) {
+  const N = planes.map((pl) => [planeNormal(pl.map(([u, v]) => camPoint(p, u, v, k, b))).n, pl.length]);
+  let s = 0, w = 0;
+  for (let i = 0; i < N.length; i++) for (let j = i + 1; j < N.length; j++) {
+    const th = Math.acos(Math.min(1, Math.abs(N[i][0].dot(N[j][0])))) * 180 / Math.PI, ww = Math.sqrt(N[i][1] * N[j][1]);
+    s += ww * Math.min(th, 90 - th); w += ww;
+  }
+  return w ? s / w : null;
+}
+function selfCalibrate(p, i) {
+  const planes = (p.planes = photoPlanes(p));
+  const e0 = rectError(p, planes);
+  if (planes.length < 3 || e0 === null) return console.info(`calib ${i}: ${planes.length} planes, kept`);
+  const dm = median(Array.from(p.depthN));
+  const cost = (k, b) => rectError(p, planes, k, b) + 10 * Math.abs(Math.log(k)) + 10 * Math.abs(b / dm); // ponytail: mild pull to EXIF values when planes can't decide
+  let best = [cost(1, 0), 1, 0];
+  for (let ki = -10; ki <= 10; ki++) for (let bi = -10; bi <= 10; bi++) {
+    const k = Math.exp(ki * 0.05), b = bi * 0.05 * dm, c = cost(k, b);
+    if (c < best[0]) best = [c, k, b];
+  }
+  const [, k, b] = best;
+  if (k === 1 && b === 0) return console.info(`calib ${i}: ${planes.length} planes, ${e0.toFixed(1)}° off, kept`);
+  const e1 = rectError(p, planes, k, b);
+  p.proj.elements[0] *= k; p.proj.elements[5] *= k;
+  for (const a of [p.depth, p.depthN]) for (let q = 0; q < a.length; q++) a[q] = Math.max(0.1, a[q] + b);
+  console.info(`calib ${i}: ${planes.length} planes, focal x${k.toFixed(2)}, depth ${b >= 0 ? '+' : ''}${b.toFixed(2)} m; planes ${e0.toFixed(1)}° -> ${e1.toFixed(1)}° off`);
 }
 
 // Every photo has its own depth estimate, and PnP only fixes its scale at the matched features: the floors of two
@@ -786,7 +856,7 @@ function solvePose(cv, a, fa, b, fb) {
   const dist = cv.Mat.zeros(4, 1, cv.CV_64F), rvec = new cv.Mat(), tvec = new cv.Mat(), inl = new cv.Mat(), R = new cv.Mat();
   const ok = cv.solvePnPRansac(O, I, K, dist, rvec, tvec, false, 500, 10, 0.99, inl);
   let res = { inliers: 0 };
-  if (ok && inl.rows >= 20) {
+  if (ok && inl.rows >= 15) { // ponytail: 15 locates harder photos; wrong poses get caught by the epipolar check in refineDepth
     cv.Rodrigues(rvec, R);
     const r = R.data64F, t = tvec.data64F;
     // OpenCV camera (x right, y down, z forward) -> three camera (y up, z backward)
