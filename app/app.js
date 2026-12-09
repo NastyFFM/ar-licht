@@ -1097,6 +1097,18 @@ function orbitBy(dx, dy) {
   const rot = yaw.multiply(pitch);
   camera.position.sub(pivot).applyQuaternion(rot).add(pivot);
   camera.quaternion.premultiply(rot);
+  viewMoved(l, pivot);
+}
+// Zoom: move the camera along the line to the lamp's pivot (k < 1 = closer), keeping the lamp where it is on screen
+function zoomBy(k) {
+  const l = selected || lamps[0];
+  const pivot = l ? lampPivot(l, free || { a: photos[current], b: photos[current], f: 0 }) : orbitPivot();
+  const v = camera.position.clone().sub(pivot), d = THREE.MathUtils.clamp(v.length() * k, 0.3, 12);
+  camera.position.copy(pivot).addScaledVector(v.normalize(), d);
+  viewMoved(l, pivot);
+}
+// after the camera moved: new photo mix, follow the lamp if the mix shifted it, matching projection
+function viewMoved(l, pivot) {
   free = photoMix();
   if (l) camera.position.add(lampPivot(l, free).sub(pivot)); // the new mix moves the lamp a little: follow it, so it stays put on screen
   const m = new THREE.Matrix4();
@@ -1144,6 +1156,28 @@ renderer.domElement.addEventListener('pointermove', (e) => {
 renderer.domElement.addEventListener('pointerup', () => {
   if (orbit && !orbit.moved) selectLamp(null); // a click on nothing closes the inspector
   if (orbit?.moved && $('#snapView').checked) snapToNearest();
-  else if (orbit?.moved && free) document.querySelectorAll('#thumbs img').forEach((img, k) => img.classList.toggle('on', photos[k] === (free.f > 0.5 ? free.b : free.a)));
+  else if (orbit?.moved) markThumb();
   orbit = dragging = null;
 });
+const markThumb = () => free && document.querySelectorAll('#thumbs img').forEach((img, k) => img.classList.toggle('on', photos[k] === (free.f > 0.5 ? free.b : free.a)));
+
+// zoom towards the lamp: mouse wheel, and pinch with two fingers (zoom does not snap back into a photo)
+renderer.domElement.addEventListener('wheel', (e) => {
+  e.preventDefault();
+  if (flight || current < 0 || addMode) return;
+  zoomBy(Math.exp(e.deltaY * (e.ctrlKey ? 0.01 : 0.0015))); // ctrlKey: trackpad pinch arrives as a wheel with small deltas
+  markThumb();
+}, { passive: false });
+const touches = new Map();
+let pinch = 0;
+const spread = () => { const [a, b] = [...touches.values()]; return Math.hypot(a.x - b.x, a.y - b.y); };
+renderer.domElement.addEventListener('pointerdown', (e) => {
+  touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (touches.size === 2 && !flight && current >= 0 && !addMode) { orbit = dragging = null; pinch = spread(); }
+});
+renderer.domElement.addEventListener('pointermove', (e) => {
+  if (!touches.has(e.pointerId)) return;
+  touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (touches.size === 2 && pinch) { const d = Math.max(spread(), 20); zoomBy(pinch / d); pinch = d; markThumb(); } // floor: fingers almost touching
+});
+for (const t of ['pointerup', 'pointercancel']) renderer.domElement.addEventListener(t, (e) => { touches.delete(e.pointerId); if (touches.size < 2) pinch = 0; });
