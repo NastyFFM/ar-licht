@@ -60,8 +60,12 @@
   .group { display:grid; gap:.7em; }
   input[type=range] { width:100%; accent-color:var(--acc); }
   .props-head { display:flex; justify-content:space-between; align-items:center; }
-  #closeProps { width:2rem; height:2rem; padding:0; font-size:1.3rem; line-height:1; background:transparent; color:var(--mut); }
-  #closeProps:hover { color:var(--fg); background:#2a2d34; }
+  #props.mini > :not(.props-head) { display:none; }
+  #props.tuning { background:transparent; box-shadow:none; }
+  #props.tuning > :not(label.active) { visibility:hidden; }
+  #props.tuning label.active { background:var(--panel); border-radius:10px; padding:.4em .6em; }
+  #miniProps, #closeProps { width:2rem; height:2rem; padding:0; font-size:1.3rem; line-height:1; background:transparent; color:var(--mut); }
+  #miniProps:hover, #closeProps:hover { color:var(--fg); background:#2a2d34; }
   .types { display:flex; gap:.4em; flex-wrap:wrap; }
   .types button { padding:.45em .9em; font-size:.9em; }
   .types-label { width:100%; font-size:.75rem; color:var(--mut); margin-top:.2em; }
@@ -71,7 +75,7 @@
   #thumbs { display:flex; gap:.5rem; overflow-x:auto; flex:1; }
   #thumbs img { height:64px; border-radius:8px; opacity:.6; cursor:pointer; border:2px solid transparent; }
   #thumbs img.on { opacity:1; border-color:var(--acc); }
-  #hint { position:absolute; left:50%; top:max(4.5rem, calc(env(safe-area-inset-top) + 4rem)); transform:translateX(-50%); z-index:1; font-size:.9em; background:var(--panel); border-radius:999px; padding:.5em 1.1em; white-space:nowrap; }
+  #hint { position:absolute; left:50%; bottom:calc(max(.8rem, env(safe-area-inset-bottom)) + 84px); transform:translateX(-50%); z-index:1; font-size:.9em; background:var(--panel); border-radius:14px; padding:.5em 1.1em; width:max-content; max-width:calc(100% - 1.6rem); text-align:center; }
   button:focus-visible, input:focus-visible, select:focus-visible { outline:2px solid var(--acc); outline-offset:2px; }
 
   /* phone */
@@ -90,12 +94,13 @@
     #panel { background:#16181d; border-left:1px solid rgba(255,255,255,.07); padding:1.6rem 1.4rem; display:flex; flex-direction:column; gap:2rem; overflow-y:auto; }
     #panel .room, #props { position:static; transform:none; width:auto; background:none; padding:0; border-radius:0; grid-template-columns:none; }
     #panel .room h2 { display:block; }
+    #miniProps { display:none; }
     #panel .room label, #panel .room label.axis { grid-template-columns:7.2em 1fr; }
     #panel .room label.axis span { display:inline; }
     #panel .room label.check { grid-template-columns:auto 1fr; }
     #panel label { grid-template-columns:7.2em 1fr auto; }
     #thumbs img { height:72px; }
-    #hint { top:1.2rem; }
+    #hint { top:1.2rem; bottom:auto; }
   }
   @media (prefers-reduced-motion: reduce) { * { transition:none !important; } }
 
@@ -121,8 +126,8 @@
   </div>
   <label class="res"><span>Tiefenauflösung</span>
     <select id="depthRes" aria-label="Auflösung der KI-Tiefenkarte">
-      <option value="266">Niedrig: 350 × 266 Tiefenpunkte (4:3), schnell</option>
-      <option value="518" selected>Mittel: 686 × 518 Tiefenpunkte (4:3), Standard</option>
+      <option value="266" selected>Niedrig: 350 × 266 Tiefenpunkte (4:3), schnell, Standard</option>
+      <option value="518">Mittel: 686 × 518 Tiefenpunkte (4:3)</option>
       <option value="770">Hoch: 1022 × 770 Tiefenpunkte (4:3), langsam</option>
     </select>
   </label>
@@ -175,7 +180,7 @@
       <label class="check" title="Leuchte in jedem Foto auf dessen eigene Wand schieben: liegt pro Foto genauer, kann aber zwischen Fotos springen"><input id="lampFit" type="checkbox" checked><span>Leuchte pro Foto anpassen</span></label>
     </div>
     <div class="group hidden" id="props">
-      <div class="props-head"><h2>Leuchte</h2><button id="closeProps" aria-label="Leuchten-Einstellungen schließen">×</button></div>
+      <div class="props-head"><h2>Leuchte</h2><span><button id="miniProps" aria-label="Leuchten-Einstellungen ein- oder ausklappen" aria-expanded="true">–</button><button id="closeProps" aria-label="Leuchten-Einstellungen schließen">×</button></span></div>
       <div class="types" id="types"></div>
       <label><span>Farbtemperatur</span><input id="kelvin" type="range" min="2200" max="6500" step="100"><output id="kOut"></output></label>
       <label><span>Helligkeit</span><input id="power" type="range" min="0" max="4" step="0.05"><output id="pOut"></output></label>
@@ -189,6 +194,6 @@
 
 <div id="busy"><div id="busyText">…</div></div>
 
-<script type="module" src="app.js?v=41"></script>
+<script type="module" src="app.js?v=42"></script>
 </body>
 </html>

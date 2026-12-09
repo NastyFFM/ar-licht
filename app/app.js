@@ -404,7 +404,7 @@ function addPhoto(canvas, proj, cam, calib) {
 // ---------- depth + reconstruction ----------
 // depth map short side -> mesh columns: a finer depth map only shows with a finer mesh (GPU cost grows with the square)
 const MESH_W = { 266: 120, 518: 160, 770: 240 };
-$('#depthRes').value = localStorage.getItem('depthRes') ?? '518';
+$('#depthRes').value = localStorage.getItem('depthRes') ?? '266';
 $('#depthRes').onchange = (e) => localStorage.setItem('depthRes', e.target.value);
 async function finishCapture() {
   if (!photos.length) return show('start');
@@ -1304,13 +1304,21 @@ $('#snap').onchange = (e) => { SNAP_DEG = +e.target.value; lamps.forEach((l) => 
 $('#lampFit').onchange = () => lamps.forEach((l) => l.snap.clear());
 $('#amb').oninput = (e) => { lightUniforms.amb.value = +e.target.value; };
 $('#closeProps').onclick = () => selectLamp(null);
+$('#miniProps').onclick = () => { const m = $('#props').classList.toggle('mini'); $('#miniProps').setAttribute('aria-expanded', !m); $('#miniProps').textContent = m ? '+' : '–'; };
+const desktop = matchMedia('(min-width: 900px) and (orientation: landscape)'); // settings column beside the photo
+// while a slider is held, only that slider stays visible, so its effect on the photo can be seen
+for (const r of document.querySelectorAll('#props input[type=range]')) {
+  r.addEventListener('pointerdown', () => { if (desktop.matches) return; $('#props').classList.add('tuning'); r.closest('label').classList.add('active'); });
+}
+addEventListener('pointerup', () => { $('#props').classList.remove('tuning'); document.querySelectorAll('#props label.active').forEach((x) => x.classList.remove('active')); });
 $('#del').onclick = () => { lamps.splice(0).forEach((l) => l.group.removeFromParent()); selectLamp(null); };
 let pendingKind = 'halo';
+const lastKind = ['halo', 'schirm']; // [wall, floor]
 $('#add').onclick = () => {
   if (free) snapToNearest();
   addMode = !addMode;
   if (!addMode && lamps[0]) pendingKind = lamps[0].kind;
-  $('#hint').textContent = LAMPS[pendingKind].floor ? 'Wähle eine Stelle am Boden für die Stehleuchte.' : 'Wähle eine Stelle an der Wand für die Leuchte.';
+  $('#hint').textContent = 'Tippe an die Wand für eine Wandleuchte oder auf den Boden für eine Stehleuchte.';
   $('#add').classList.toggle('on', addMode);
   $('#hint').classList.toggle('hidden', !addMode);
   $('#stage').classList.toggle('adding', addMode);
@@ -1361,7 +1369,25 @@ function photoMix(at = camera.position, rot = camera.quaternion) {
   const w1 = d3 === Infinity ? d2 : d2 * (d3 - d1), w2 = d3 === Infinity ? d1 : d1 * (d3 - d2);
   return { a: d[0].p, b: d[1].p, f: w1 + w2 > 1e-9 ? w2 / (w1 + w2) : 0 };
 }
+// Orbit centre: the point all photo cameras look at (least squares to their optical axes). Turning around it moves the
+// camera along the path the photos were taken from, so letting go lands close to the next photo. Fallback: lamp/centre.
+function viewFocus() {
+  const ps = photos.filter((p) => p.posed !== false && p.cam);
+  if (ps.length < 2) return null;
+  const A = new THREE.Matrix3().set(0, 0, 0, 0, 0, 0, 0, 0, 0).elements, b = [0, 0, 0];
+  for (const p of ps) {
+    const { pos: o, q } = poseOf(p), d = new THREE.Vector3(0, 0, -1).applyQuaternion(q), dd = [d.x, d.y, d.z], oo = [o.x, o.y, o.z];
+    for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) { const m = (r === c ? 1 : 0) - dd[r] * dd[c]; A[c * 3 + r] += m; b[r] += m * oo[c]; }
+  }
+  const M = new THREE.Matrix3().fromArray(A);
+  if (Math.abs(M.determinant()) < 1e-3) return null; // all axes (nearly) parallel
+  const X = new THREE.Vector3(...b).applyMatrix3(M.invert());
+  const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion), t = X.clone().sub(camera.position).dot(fwd);
+  return t > 0.5 && t < 12 ? X : null; // behind the view or absurdly far: no use as a centre
+}
 function orbitPivot() {
+  const f = viewFocus();
+  if (f) return f;
   const l = selected || lamps[0];
   if (l) return l.group.position.clone();
   const hit = rayAt(...(() => { const r = renderer.domElement.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; })())
@@ -1370,10 +1396,53 @@ function orbitPivot() {
 }
 // the lamp's pivot (its origin) as the view mix (a, b, f) shows it
 const lampPivot = (l, { a, b, f }) => snapped(l, a).pos.clone().lerp(snapped(l, b).pos, f);
+// A drag scrubs along the photos: around the focus, sorted by azimuth, radius, height and view direction are
+// interpolated between neighbouring photos, so at a photo's azimuth the camera stands exactly in that photo and letting
+// go hardly moves it. Past the outermost photos it keeps turning around the focus. Vertical drag tilts on top of that.
+// ponytail: photos more than 180° apart around the focus get split at the back; fine for photos of one corner.
+function orbitPath(F) {
+  const x0 = new THREE.Vector3(1, 0, 0).projectOnPlane(UP).normalize(), z0 = x0.clone().cross(UP);
+  const flat = (v) => v.clone().addScaledVector(UP, -v.dot(UP));
+  const azOf = (v) => Math.atan2(v.dot(z0), v.dot(x0)), ac = azOf(flat(camera.position.clone().sub(F)));
+  const wrap = (a) => Math.atan2(Math.sin(a), Math.cos(a));
+  const pts = photos.filter((p) => p.posed !== false && p.cam).map((p) => {
+    const { pos, q } = poseOf(p), v = pos.sub(F), h = v.dot(UP);
+    return { a: wrap(azOf(flat(v)) - ac), r: flat(v).length(), h, q };
+  }).sort((s, t) => s.a - t.a);
+  return { F, x0, z0, ac, pts };
+}
+function pathPose({ F, x0, z0, ac, pts }, a) {
+  const i = pts.findIndex((s) => s.a > a), s = pts[Math.max(0, i < 0 ? pts.length - 1 : i - 1)], t = i <= 0 ? s : pts[i];
+  const f = t === s ? 0 : (a - s.a) / (t.a - s.a);
+  const q = s.q.clone().slerp(t.q, f);
+  if (t === s) q.premultiply(new THREE.Quaternion().setFromAxisAngle(UP, -(a - s.a))); // past the last photo: keep turning
+  const dir = x0.clone().multiplyScalar(Math.cos(a + ac)).addScaledVector(z0, Math.sin(a + ac));
+  return { pos: F.clone().addScaledVector(dir, THREE.MathUtils.lerp(s.r, t.r, f)).addScaledVector(UP, THREE.MathUtils.lerp(s.h, t.h, f)), q };
+}
+function orbitStart() {
+  const F = viewFocus();
+  if (!F) return null;
+  const path = orbitPath(F), p0 = pathPose(path, 0);
+  // offset of the current view from the path (zoomed, or left between photos): kept constant during the drag
+  return { path, a: 0, pitch: 0, dPos: camera.position.clone().sub(p0.pos), dq: camera.quaternion.clone().multiply(p0.q.clone().invert()) };
+}
 function orbitBy(dx, dy) {
-  const l = selected || lamps[0], W = renderer.domElement.clientWidth;
+  const W = renderer.domElement.clientWidth, o = orbit.path;
+  if (o) {
+    o.a += dx / W * Math.PI / 2;
+    o.pitch = THREE.MathUtils.clamp(o.pitch - dy / W * Math.PI / 2, -1.2, 1.2);
+    const { pos, q } = pathPose(o.path, o.a);
+    pos.add(o.dPos); q.premultiply(o.dq);
+    const tilt = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0).applyQuaternion(q), o.pitch);
+    camera.position.copy(pos.sub(o.path.F).applyQuaternion(tilt).add(o.path.F));
+    camera.quaternion.copy(q.premultiply(tilt));
+    free = photoMix();
+    setProjection(mixProj(free));
+    return;
+  }
+  const l = selected || lamps[0];
   const mix = free || { a: photos[current], b: photos[current], f: 0 };
-  const pivot = l ? lampPivot(l, mix) : orbit.pivot; // always the lamp's pivot as currently shown, not where the drag began
+  const pivot = orbit.pivot, lampAt = l ? lampPivot(l, mix) : pivot; // lampAt: the lamp as currently shown, to follow below
   const yaw = new THREE.Quaternion().setFromAxisAngle(UP, -dx / W * Math.PI / 2);
   const right = new THREE.Vector3(1, 0, 0).applyQuaternion(camera.quaternion);
   let pitch = new THREE.Quaternion().setFromAxisAngle(right, -dy / W * Math.PI / 2);
@@ -1382,7 +1451,7 @@ function orbitBy(dx, dy) {
   const rot = yaw.multiply(pitch);
   camera.position.sub(pivot).applyQuaternion(rot).add(pivot);
   camera.quaternion.premultiply(rot);
-  viewMoved(l, pivot);
+  viewMoved(l, lampAt);
 }
 // Zoom: move the camera along the line to the lamp's pivot (k < 1 = closer), keeping the lamp where it is on screen
 function zoomBy(k) {
@@ -1420,8 +1489,12 @@ renderer.domElement.addEventListener('pointerdown', (e) => {
   if (flight || current < 0) return;
   if (addMode && free) return snapToNearest(); // placing works on a photo, not between two
   if (addMode) {
-    const s = surfaceAt(e.clientX, e.clientY), floor = LAMPS[pendingKind].floor;
-    if (!s || (floor ? !isFloor(s.n) : !isWall(s.n))) return; // floor lamps on the floor, wall lamps on walls
+    const s = surfaceAt(e.clientX, e.clientY);
+    if (!s || !(isFloor(s.n) || isWall(s.n))) return;
+    // the surface decides: floor -> floor lamp, wall -> wall lamp; the chosen kind if it fits, else the last one of that type
+    const floor = isFloor(s.n);
+    if (!!LAMPS[pendingKind].floor !== floor) pendingKind = lastKind[+floor];
+    lastKind[+floor] = pendingKind;
     const old = lamps.splice(0)[0];
     old?.group.removeFromParent();
     const l = addLamp(pendingKind, s.p, floor ? UP : s.n);
@@ -1437,7 +1510,7 @@ renderer.domElement.addEventListener('pointerdown', (e) => {
   renderer.domElement.setPointerCapture(e.pointerId);
   if (l && free) { selectLamp(l); return snapToNearest(); } // dragging the lamp works on a photo, not between two
   if (l) { selectLamp(l); dragging = l; return; }
-  orbit = { x: e.clientX, y: e.clientY, moved: false, pivot: orbitPivot() };
+  orbit = { x: e.clientX, y: e.clientY, moved: false, pivot: orbitPivot(), path: orbitStart() };
 });
 renderer.domElement.addEventListener('pointermove', (e) => {
   if (orbit) {
