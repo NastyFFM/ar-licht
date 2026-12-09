@@ -740,9 +740,10 @@ addEventListener('resize', () => current >= 0 && fitCanvas(photos[current]));
 
 function goTo(i, animate = true) {
   if ((i === current && !free) || flight) return;
-  let from = photos[current], f0 = 0;
+  let from = photos[current], f0 = 0, start = null;
   const to = photos[i];
-  if (free) { // leave the orbit from where the camera is, keeping its current photo mix so nothing pops
+  if (free) {
+    start = free; // the lamp starts exactly where the orbit view had it // leave the orbit from where the camera is, keeping its current photo mix so nothing pops
     if (free.b === to) { from = free.a; f0 = free.f; } else if (free.a === to) { from = free.b; f0 = 1 - free.f; } else from = free.a;
     free = null;
   }
@@ -754,7 +755,7 @@ function goTo(i, animate = true) {
     to.mesh.visible = true;
   } else {
     const fromPhoto = f0 === 0 && camera.position.distanceTo(poseOf(from).pos) < 1e-4;
-    flight = { from, to, f0, pull: fromPhoto ? 0.5 : 0, a: { pos: camera.position.clone(), q: camera.quaternion.clone() },
+    flight = { from, to, f0, start: start || { a: from, b: from, f: 0 }, pull: fromPhoto ? 0.5 : 0, a: { pos: camera.position.clone(), q: camera.quaternion.clone() },
       pa: camera.projectionMatrix.clone(), b: poseOf(to), t0: performance.now(), e: 0 };
   }
   current = i;
@@ -792,23 +793,25 @@ function editorFrame() {
   updateFlight();
   camera.updateMatrixWorld();
   if (flight) {
-    const { from, to, f0, e } = flight;
-    return renderBlend(from, to, f0 + (1 - f0) * THREE.MathUtils.smoothstep(e, 0.1, 0.9), f0 + (1 - f0) * e);
+    const { from, to, f0, e, start } = flight;
+    return renderBlend(from, to, f0 + (1 - f0) * THREE.MathUtils.smoothstep(e, 0.1, 0.9), [start.a, start.b, start.f, to, e]);
   }
-  if (free) return renderBlend(free.a, free.b, free.f, free.f);
+  if (free) return renderBlend(free.a, free.b, free.f, [free.a, free.b, free.f]);
   setLamps(photos[current]);
   renderer.render(scene, camera);
 }
 
 // lamps (meshes + light uniforms) as they sit in photo p
-// with q and e (flight): the lamp glides from its spot in p to its spot in q, the same in both renderings, so it never jumps
-function setLamps(p, q, e = 0) {
+// Lamp pose between photos: f of the way from its spot in p to its spot in q, then e of the way on to its spot in dest.
+// Both renderings of a blend get the same pose, and it follows the view's weights continuously, so it never jumps.
+function setLamps(p, q = p, f = 0, dest = null, e = 0) {
   const u = lightUniforms;
   u.nL.value = lamps.length;
   lamps.forEach((l, i) => {
-    const def = LAMPS[l.kind], g = l.group, s = snapped(l, p), t = q ? snapped(l, q) : s;
-    g.position.lerpVectors(s.pos, t.pos, e);
-    g.quaternion.slerpQuaternions(s.q, t.q, e);
+    const def = LAMPS[l.kind], g = l.group, s = snapped(l, p), t = snapped(l, q);
+    g.position.lerpVectors(s.pos, t.pos, f);
+    g.quaternion.slerpQuaternions(s.q, t.q, f);
+    if (dest) { const r = snapped(l, dest); g.position.lerp(r.pos, e); g.quaternion.slerp(r.q, e); }
     g.updateMatrixWorld();
     u.lPos.value[i].fromArray(def.emit).applyMatrix4(g.matrixWorld);
     u.lDir.value[i].set(0, def.floor ? 0 : 1, def.floor ? 1 : 0).applyQuaternion(g.quaternion);
@@ -847,13 +850,13 @@ blendQuad.frustumCulled = false;
 blendScene.add(blendQuad);
 const bufSize = new THREE.Vector2();
 
-// photo `to` weighs f in the mix; the lamp sits lampT of the way from its spot in `from` to its spot in `to`
-function renderBlend(from, to, f, lampT) {
+// photo `to` weighs f in the image mix; lampArgs go to setLamps
+function renderBlend(from, to, f, lampArgs) {
   renderer.getDrawingBufferSize(bufSize);
   for (const [rt, show] of [[rtA, from], [rtB, to]]) {
     rt.setSize(bufSize.x, bufSize.y);
     photos.forEach((p) => (p.mesh.visible = p === show));
-    setLamps(from, to, lampT); // one lamp pose for both renderings, so it never shows twice or jumps
+    setLamps(...lampArgs); // one lamp pose for both renderings, so it never shows twice
     renderer.setRenderTarget(rt);
     renderer.setClearColor(0x000000, 0);
     renderer.clear();
@@ -1062,13 +1065,16 @@ function surfaceAt(x, y) {
 let free = null, orbit = null; // free: { a, b, f } photo mix of an off-photo view; orbit: active drag
 function photoMix() {
   const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion);
-  // ponytail: two-photo mix; when a third photo overtakes the second the mix pops a bit, blend 3 if that shows
   const d = photos.map((p) => {
     const { pos, q } = poseOf(p);
     return { p, d: pos.distanceTo(camera.position) + 1.5 * fwd.angleTo(new THREE.Vector3(0, 0, -1).applyQuaternion(q)) };
   }).sort((x, y) => x.d - y.d);
   if (d.length < 2) return { a: d[0].p, b: d[0].p, f: 0 };
-  return { a: d[0].p, b: d[1].p, f: d[0].d / Math.max(d[0].d + d[1].d, 1e-6) };
+  // weights 1/d - 1/d3: the second photo fades to zero just as a third one catches up with it, so the mix (and with it
+  // the lamp pose and the projection) changes continuously, also when the nearest photos swap
+  const [d1, d2] = [d[0].d, d[1].d], d3 = d[2]?.d ?? Infinity;
+  const w1 = d3 === Infinity ? d2 : d2 * (d3 - d1), w2 = d3 === Infinity ? d1 : d1 * (d3 - d2);
+  return { a: d[0].p, b: d[1].p, f: w1 + w2 > 1e-9 ? w2 / (w1 + w2) : 0 };
 }
 function orbitPivot() {
   const l = selected || lamps[0];
