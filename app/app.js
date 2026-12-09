@@ -440,6 +440,7 @@ async function finishCapture() {
     alignFloors(); alignFloors(); // second pass: the floor band shifts with the scale
     busy('Tiefen werden abgeglichen …');
     await new Promise((r) => setTimeout(r)); // let the busy text paint
+    estimateRoomYaw(); // wall targets snap to the room axes
     refineDepth();
   }
   estimateRoomYaw();
@@ -588,6 +589,7 @@ function alignFloors() {
 // grid of log depth factors, and each photo but 0 a small pose correction. Levenberg-Marquardt minimises
 //  - the 3D gap between both back-projections of every feature match (one spot in the room = one point),
 //  - floor samples off the common floor height,
+//  - samples of each big plane (RANSAC) off that plane, its normal snapped to up or the nearest room axis (box corners at 90°),
 //  - grid roughness and a weak pull to 0, so depth only bends where the matches ask for it.
 function refineDepth() {
   const act = photos.filter((p) => p.posed && p.feat);
@@ -626,9 +628,23 @@ function refineDepth() {
     }
   }
   if (matches.length < 30) return console.warn('refine: only', matches.length, 'matches');
-  // parameters: per photo NG grid values, then (not photo 0) rotation w and translation t about its camera centre
+  // walls: the photo's RANSAC planes that face sideways within 20° of a room axis; target normal = that axis, offset free
+  const roomZ = roomX.clone().cross(UP), walls = [];
+  for (const p of act) for (const pl of p.planes ?? []) {
+    const S = pl.filter((_, q) => q % Math.max(1, Math.floor(pl.length / 120)) === 0).map(([u, v]) => sample(p, u, v)).filter(Boolean);
+    if (S.length < 20) continue;
+    const { n, m } = planeNormal(S.map((s) => s.c0.clone().applyMatrix4(p.cam)));
+    if (Math.abs(n.dot(UP)) > Math.cos(THREE.MathUtils.degToRad(20))) { const t = n.dot(UP) > 0 ? UP.clone() : UP.clone().negate(); walls.push({ S, t, d: t.dot(m) }); continue; } // floor, rug, table top
+    if (Math.abs(n.dot(UP)) > 0.3) continue; // slanted (sofa back, cushions): not part of the box
+    const th = Math.atan2(n.dot(roomZ), n.dot(roomX)), a = Math.round(th / (Math.PI / 2)) * (Math.PI / 2);
+    if (Math.abs(th - a) > THREE.MathUtils.degToRad(20)) continue; // slanted: not a wall of the box
+    const t = roomX.clone().multiplyScalar(Math.cos(a)).addScaledVector(roomZ, Math.sin(a));
+    walls.push({ S, t, d: t.dot(m) });
+  }
+  // parameters: per photo NG grid values, then (not photo 0) rotation w and translation t about its camera centre; then one offset per wall
   let P = 0;
   for (const [i, p] of act.entries()) { p.grid = new Float64Array(NG); p.gi = P; p.pi = i ? P + NG : -1; P += NG + (i ? 6 : 0); }
+  for (const w of walls) w.di = P++;
   const H = new Float64Array(P * P), g = new Float64Array(P);
   const C = new Map();
   const point = (s) => { // world point + Jacobian rows (per axis: [[param, d]])
@@ -656,12 +672,15 @@ function refineDepth() {
       cost += huber(n, KM);
       [r.x, r.y, r.z].forEach((rc, c) => row([...A.J[c], ...B.J[c].map(([k, d]) => [k, -d])], rc, wt, build));
     }
-    for (const s of floors) {
-      const A = point(s), r = A.X.dot(UP) - floorRef, wt = Math.abs(r) < KF ? 1 : KF / Math.abs(r), J = new Map();
-      cost += huber(Math.abs(r), KF);
-      [UP.x, UP.y, UP.z].forEach((u, c) => A.J[c].forEach(([k, d]) => J.set(k, (J.get(k) ?? 0) + u * d)));
+    const onPlane = (s, n, d, di) => { // sample s on plane n·X = d (d = param di when di >= 0)
+      const A = point(s), r = A.X.dot(n) - d, wt = Math.abs(r) < KF ? 1 : KF / Math.abs(r), J = new Map();
+      [n.x, n.y, n.z].forEach((u, c) => A.J[c].forEach(([k, dd]) => J.set(k, (J.get(k) ?? 0) + u * dd)));
+      if (di >= 0) J.set(di, -1);
       row([...J], r, wt, build);
-    }
+      return huber(Math.abs(r), KF);
+    };
+    for (const s of floors) cost += onPlane(s, UP, floorRef, -1);
+    for (const w of walls) for (const s of w.S) cost += onPlane(s, w.t, w.d, w.di);
     for (const p of act) for (let y = 0; y < GY; y++) for (let x = 0; x < GX; x++) {
       const k = y * GX + x;
       for (const nb of [x + 1 < GX ? k + 1 : -1, y + 1 < GY ? k + GX : -1]) if (nb >= 0) {
@@ -673,14 +692,15 @@ function refineDepth() {
     }
     return cost;
   };
-  const gaps = () => { act.forEach((p) => C.set(p, new THREE.Vector3().setFromMatrixPosition(p.cam))); return [median(matches.map(([a, b]) => point(a).X.distanceTo(point(b).X))), median(floors.map((s) => Math.abs(point(s).X.dot(UP) - floorRef)))].map((v) => (v * 100).toFixed(1) + ' cm'); };
+  const gaps = () => { act.forEach((p) => C.set(p, new THREE.Vector3().setFromMatrixPosition(p.cam))); return [median(matches.map(([a, b]) => point(a).X.distanceTo(point(b).X))), median(floors.map((s) => Math.abs(point(s).X.dot(UP) - floorRef))), walls.length ? median(walls.flatMap((w) => w.S.map((s) => Math.abs(point(s).X.dot(w.t) - w.d)))) : 0].map((v) => (v * 100).toFixed(1) + ' cm'); };
   const before = gaps();
   let cost = system(true), lambda = 1e-3;
   for (let it = 0; it < 25 && lambda < 1e4; it++) {
     const A = H.slice();
     for (let k = 0; k < P; k++) A[k * P + k] += lambda * H[k * P + k] + 1e-9;
     const dx = solveLinear(A, g.map((v) => -v), P);
-    const saved = act.map((p) => [p.grid.slice(), p.cam.clone()]);
+    const saved = act.map((p) => [p.grid.slice(), p.cam.clone()]), savedD = walls.map((w) => w.d);
+    for (const w of walls) w.d += dx[w.di];
     for (const p of act) {
       for (let k = 0; k < NG; k++) p.grid[k] = THREE.MathUtils.clamp(p.grid[k] + dx[p.gi + k], -0.5, 0.5);
       if (p.pi < 0) continue;
@@ -692,9 +712,9 @@ function refineDepth() {
     }
     const c2 = system(false);
     if (c2 < cost) { cost = system(true); lambda = Math.max(1e-6, lambda / 3); }
-    else { act.forEach((p, i) => { p.grid.set(saved[i][0]); p.cam.copy(saved[i][1]); }); lambda *= 10; }
+    else { act.forEach((p, i) => { p.grid.set(saved[i][0]); p.cam.copy(saved[i][1]); }); walls.forEach((w, i) => (w.d = savedD[i])); lambda *= 10; }
   }
-  console.info(`refine: ${matches.length} matches, ${floors.length} floor samples; match gap ${before[0]} -> ${gaps()[0]}, floor gap ${before[1]} -> ${gaps()[1]}`);
+  console.info(`refine: ${matches.length} matches, ${floors.length} floor samples; match gap ${before[0]} -> ${gaps()[0]}, floor gap ${before[1]} -> ${gaps()[1]}; ${walls.length} walls, wall gap ${before[2]} -> ${gaps()[2]}`);
   act.forEach(rebuildMesh);
 }
 // dense Gaussian elimination with partial pivoting; n is a few hundred at most
