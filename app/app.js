@@ -434,7 +434,7 @@ async function finishCapture() {
     p.mesh.visible = false;
     scene.add(p.mesh);
   }
-  if (uploadMode) estimateUp();
+  if (uploadMode) { estimateUp(); if (photos.length > 1) { alignFloors(); alignFloors(); } } // second pass: the floor band shifts with the scale
   estimateRoomYaw();
   // AR: the tracked wall gives the room's axis exactly; the yaw from depth normals can be off by many degrees,
   // and the angle lock would then turn the lamp away from the wall it was anchored to
@@ -476,6 +476,32 @@ function estimateUp() {
   }
   UP.copy(est);
   console.info('up', UP.toArray().map((v) => v.toFixed(3)).join(' '));
+}
+
+// Every photo has its own depth estimate, and PnP only fixes its scale at the matched features: the floors of two
+// photos can end up decimetres apart. The floor is the biggest surface everyone sees, so rescale each photo's depth
+// about its own camera (keeps the photo exact from its viewpoint) until its floor sits at the common floor height.
+function floorHeight(p) {
+  const a = p.mesh.geometry.attributes, n = new THREE.Vector3(), v = new THREE.Vector3(), hs = [];
+  for (let i = 0; i < a.normal.count; i++) if (n.fromBufferAttribute(a.normal, i).dot(UP) > 0.9) hs.push(v.fromBufferAttribute(a.position, i).dot(UP));
+  if (hs.length < 200) return null;
+  hs.sort((x, y) => x - y);
+  const low = hs[Math.floor(hs.length * 0.1)] + 0.2; // floor = lowest horizontal surface; tables and shelves lie above
+  return median(hs.filter((h) => h < low));
+}
+function alignFloors() {
+  const camH = (p) => new THREE.Vector3().setFromMatrixPosition(p.cam).dot(UP);
+  const fl = photos.map(floorHeight), known = fl.filter((h) => h !== null);
+  if (known.length < 2) return;
+  const ref = median(known);
+  photos.forEach((p, i) => {
+    if (fl[i] === null || camH(p) - fl[i] < 0.3) return;
+    const s = THREE.MathUtils.clamp((camH(p) - ref) / (camH(p) - fl[i]), 0.6, 1.6); // ponytail: clamp guards a missed floor
+    p.scale *= s;
+    scene.remove(p.mesh); p.mesh.geometry.dispose(); p.mesh.material.uniforms.map.value.dispose();
+    p.mesh = buildPhotoMesh(p); p.mesh.visible = false; scene.add(p.mesh);
+    console.info(`photo ${i}: floor ${fl[i].toFixed(2)} -> ${floorHeight(p)?.toFixed(2)} (target ${ref.toFixed(2)}, scale x${s.toFixed(2)})`);
+  });
 }
 
 // Angle lock: lamps snap to the room's axes in steps of SNAP_DEG (0 = follow the wall normal freely), so a bumpy
