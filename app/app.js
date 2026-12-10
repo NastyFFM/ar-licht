@@ -1509,7 +1509,7 @@ renderer.domElement.addEventListener('pointerdown', (e) => {
   const l = hit && lamps.find((l) => l.group.getObjectById(hit.object.id));
   renderer.domElement.setPointerCapture(e.pointerId);
   if (l && free) { selectLamp(l); return snapToNearest(); } // dragging the lamp works on a photo, not between two
-  if (l) { selectLamp(l); dragging = l; return; }
+  if (l) { selectLamp(l); dragging = l; if (!desktop.matches) $('#props').classList.add('tuning'); return; } // inspector out of the way while moving, as with a slider
   orbit = { x: e.clientX, y: e.clientY, moved: false, pivot: orbitPivot(), path: orbitStart() };
 });
 renderer.domElement.addEventListener('pointermove', (e) => {
