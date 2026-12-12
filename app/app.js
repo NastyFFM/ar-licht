@@ -449,15 +449,22 @@ const ratioOf = (w, h) => RATIOS.reduce((b, r) => { const [x, y] = r.split(':');
 const b64 = (canvas, type = 'image/png') => canvas.toDataURL(type, 0.92).split(',')[1];
 // one call, straight to Google (Gemini key, Interactions API) or via Vercel AI Gateway (vck_ key, Chat Completions);
 // returns the last image the model produced
+let serverless = null; // null: not tried yet
 async function nb3(input, w, h, size = '1K') {
-  const key = geminiKey(), gateway = key.startsWith('vck_');
-  const r = gateway
+  const chat = input.map((i) => (i.type === 'text' ? { type: 'text', text: i.text } : { type: 'image_url', image_url: { url: `data:${i.mime_type};base64,${i.data}` } }));
+  // on Vercel the server function holds the key; elsewhere (Wi-Fi server, localhost) it 404s and the user's own key is used
+  let r = localStorage.getItem('geminiKey') || serverless === false ? null
+    : await fetch(new URL('../api/nb3', location.href), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ content: chat }) });
+  if (r && (r.status === 404 || r.status === 405 || r.status === 501)) { serverless = false; r = null; }
+  const key = r ? '' : geminiKey(), gateway = r || key?.startsWith('vck_');
+  if (!r && !key) throw new Error('kein Schlüssel');
+  r ??= gateway
     ? await fetch('https://ai-gateway.vercel.sh/v1/chat/completions', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
       body: JSON.stringify({
         model: 'google/gemini-nano-banana-3', modalities: ['text', 'image'],
-        messages: [{ role: 'user', content: input.map((i) => (i.type === 'text' ? { type: 'text', text: i.text } : { type: 'image_url', image_url: { url: `data:${i.mime_type};base64,${i.data}` } })) }],
+        messages: [{ role: 'user', content: chat }],
       }),
     })
     : await fetch('https://generativelanguage.googleapis.com/v1beta/interactions', {
@@ -472,7 +479,7 @@ async function nb3(input, w, h, size = '1K') {
   const j = await r.json().catch(() => ({}));
   if (!r.ok) {
     const msg = j.error?.message ?? `HTTP ${r.status}`;
-    if (r.status === 401 || r.status === 403 || /api key/i.test(msg)) localStorage.removeItem('geminiKey');
+    if (key && (r.status === 401 || r.status === 403 || /api key/i.test(msg))) localStorage.removeItem('geminiKey');
     throw new Error(msg);
   }
   let url = null;
@@ -539,7 +546,6 @@ async function finishCapture() {
   if (anchorMarker) scene.remove(anchorMarker);
   reticle.visible = false;
   const cloud = $('#depthRes').value === 'nb3';
-  if (cloud && !geminiKey()) { busy(null); return show('start'); }
   busy(cloud ? 'Tiefe kommt von Nano Banana 3 …' : 'KI-Tiefenmodell wird geladen …');
   for (const [i, p] of photos.entries()) {
     busy(`Tiefe wird berechnet … ${i + 1}/${photos.length}`);
@@ -1478,7 +1484,7 @@ async function eraseAt(p, u, v) {
   mx.putImageData(md, 0, 0);
   busy('Objekt wird entfernt …');
   const out = await nb3([
-    { type: 'image', mime_type: 'image/png', data: b64(base), annotations: [{ type: 'image_metadata', reference_type: 'base_image' }] },
+    { type: 'image', mime_type: 'image/jpeg', data: b64(base, 'image/jpeg'), annotations: [{ type: 'image_metadata', reference_type: 'base_image' }] },
     { type: 'image', mime_type: 'image/png', data: b64(mc), annotations: [{ type: 'image_metadata', reference_type: 'mask' }] },
     { type: 'text', text: 'The first image is a photo, the second is a mask of the same size: white marks the area to change, black must stay exactly as it is. Remove the object inside the masked area completely, together with its shadow and reflections. Fill the area with what is behind it, continuing the walls, floor, skirting boards and lighting of the room seamlessly and in the same perspective. Do not add anything new. Return only the edited photo at the same size.' },
   ], W, H, '2K');
@@ -1690,7 +1696,7 @@ renderer.domElement.addEventListener('pointerdown', (e) => {
   if (eraseMode) {
     if (free) return snapToNearest();
     const hit = rayAt(e.clientX, e.clientY).intersectObject(photos[current].mesh)[0];
-    if (!hit?.uv || !geminiKey()) return;
+    if (!hit?.uv) return;
     const p = photos[current];
     $('#erase').onclick();
     eraseAt(p, hit.uv.x, 1 - hit.uv.y).catch((err) => alert(`Entfernen fehlgeschlagen: ${err.message}`)).finally(() => busy(null));
