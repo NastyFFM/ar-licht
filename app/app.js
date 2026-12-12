@@ -439,7 +439,7 @@ const scaled = (src, s) => {
 function geminiKey() {
   let k = localStorage.getItem('geminiKey');
   if (!k) {
-    k = prompt('Gemini-API-Schlüssel für Nano Banana 3 (kostenpflichtige Stufe, aistudio.google.com). Er wird nur in diesem Browser gespeichert und nur an Google geschickt.')?.trim();
+    k = prompt('Schlüssel für Nano Banana 3: Vercel-AI-Gateway-Schlüssel (vck_…) oder Gemini-API-Schlüssel (kostenpflichtige Stufe). Er wird nur in diesem Browser gespeichert und nur an Vercel bzw. Google geschickt.')?.trim();
     if (k) localStorage.setItem('geminiKey', k);
   }
   return k;
@@ -447,33 +447,53 @@ function geminiKey() {
 const RATIOS = ['1:1', '4:3', '3:4', '3:2', '2:3', '16:9', '9:16', '5:4', '4:5', '21:9'];
 const ratioOf = (w, h) => RATIOS.reduce((b, r) => { const [x, y] = r.split(':'); const [bx, by] = b.split(':'); return Math.abs(Math.log((x / y) * (h / w))) < Math.abs(Math.log((bx / by) * (h / w))) ? r : b; });
 const b64 = (canvas, type = 'image/png') => canvas.toDataURL(type, 0.92).split(',')[1];
-// one Interactions call; returns the last image the model produced
+// one call, straight to Google (Gemini key, Interactions API) or via Vercel AI Gateway (vck_ key, Chat Completions);
+// returns the last image the model produced
 async function nb3(input, w, h, size = '1K') {
-  const r = await fetch('https://generativelanguage.googleapis.com/v1beta/interactions', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'x-goog-api-key': geminiKey(), 'Api-Revision': '2026-05-20' },
-    body: JSON.stringify({
-      model: 'gemini-nano-banana-3', input,
-      generation_config: { thinking_level: 'medium' },
-      response_format: { type: 'image', mime_type: 'image/png', image_size: size, aspect_ratio: ratioOf(w, h) },
-    }),
-  });
+  const key = geminiKey(), gateway = key.startsWith('vck_');
+  const r = gateway
+    ? await fetch('https://ai-gateway.vercel.sh/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
+      body: JSON.stringify({
+        model: 'google/gemini-nano-banana-3', modalities: ['text', 'image'],
+        messages: [{ role: 'user', content: input.map((i) => (i.type === 'text' ? { type: 'text', text: i.text } : { type: 'image_url', image_url: { url: `data:${i.mime_type};base64,${i.data}` } })) }],
+      }),
+    })
+    : await fetch('https://generativelanguage.googleapis.com/v1beta/interactions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key, 'Api-Revision': '2026-05-20' },
+      body: JSON.stringify({
+        model: 'gemini-nano-banana-3', input,
+        generation_config: { thinking_level: 'medium' },
+        response_format: { type: 'image', mime_type: 'image/png', image_size: size, aspect_ratio: ratioOf(w, h) },
+      }),
+    });
   const j = await r.json().catch(() => ({}));
   if (!r.ok) {
-    if (r.status === 400 && /key/i.test(j.error?.message ?? '') || r.status === 401 || r.status === 403) localStorage.removeItem('geminiKey');
-    throw new Error(j.error?.message ?? `HTTP ${r.status}`);
+    const msg = j.error?.message ?? `HTTP ${r.status}`;
+    if (r.status === 401 || r.status === 403 || /api key/i.test(msg)) localStorage.removeItem('geminiKey');
+    throw new Error(msg);
   }
-  const imgs = [], texts = [];
-  (function walk(o) {
-    if (!o || typeof o !== 'object') return;
-    if (o.type === 'image' && o.data) imgs.push(o);
-    else if (o.type === 'text' && o.text) texts.push(o.text);
-    else Object.values(o).forEach(walk);
-  })(j.steps?.filter((s) => s.type === 'model_output') ?? j);
-  if (!imgs.length && j.output_image?.data) imgs.push(j.output_image);
-  if (!imgs.length) throw new Error(texts.join(' ') || 'kein Bild zurückbekommen');
+  let url = null;
+  if (gateway) {
+    const m = j.choices?.[0]?.message;
+    url = m?.images?.at(-1)?.image_url?.url;
+    if (!url) throw new Error(m?.content || 'kein Bild zurückbekommen');
+  } else {
+    const imgs = [], texts = [];
+    (function walk(o) {
+      if (!o || typeof o !== 'object') return;
+      if (o.type === 'image' && o.data) imgs.push(o);
+      else if (o.type === 'text' && o.text) texts.push(o.text);
+      else Object.values(o).forEach(walk);
+    })(j.steps?.filter((s) => s.type === 'model_output') ?? j);
+    if (!imgs.length && j.output_image?.data) imgs.push(j.output_image);
+    if (!imgs.length) throw new Error(texts.join(' ') || 'kein Bild zurückbekommen');
+    url = `data:${imgs.at(-1).mime_type ?? 'image/png'};base64,${imgs.at(-1).data}`;
+  }
   const img = new Image();
-  img.src = `data:${imgs.at(-1).mime_type ?? 'image/png'};base64,${imgs.at(-1).data}`;
+  img.src = url;
   await img.decode();
   return img;
 }
@@ -1460,7 +1480,7 @@ async function eraseAt(p, u, v) {
   const out = await nb3([
     { type: 'image', mime_type: 'image/png', data: b64(base), annotations: [{ type: 'image_metadata', reference_type: 'base_image' }] },
     { type: 'image', mime_type: 'image/png', data: b64(mc), annotations: [{ type: 'image_metadata', reference_type: 'mask' }] },
-    { type: 'text', text: 'Remove the object inside the masked area completely, together with its shadow and reflections. Fill the area with what is behind it, continuing the walls, floor, skirting boards and lighting of the room seamlessly and in the same perspective. Do not add anything new.' },
+    { type: 'text', text: 'The first image is a photo, the second is a mask of the same size: white marks the area to change, black must stay exactly as it is. Remove the object inside the masked area completely, together with its shadow and reflections. Fill the area with what is behind it, continuing the walls, floor, skirting boards and lighting of the room seamlessly and in the same perspective. Do not add anything new. Return only the edited photo at the same size.' },
   ], W, H, '2K');
   // only the masked pixels change: the model may shift the rest slightly
   for (let q = 0; q < mask.length; q++) md.data[q * 4 + 3] = mask[q] ? 255 : 0;
