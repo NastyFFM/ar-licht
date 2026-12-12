@@ -402,35 +402,132 @@ function addPhoto(canvas, proj, cam, calib) {
 }
 
 // ---------- depth + reconstruction ----------
+
 // depth map short side -> mesh columns: a finer depth map only shows with a finer mesh (GPU cost grows with the square)
 const MESH_W = { 266: 120, 518: 160, 770: 240 };
 $('#depthRes').value = localStorage.getItem('depthRes') ?? '266';
 $('#depthRes').onchange = (e) => localStorage.setItem('depthRes', e.target.value);
+const depthShort = () => ($('#depthRes').value === 'nb3' ? 518 : +$('#depthRes').value);
+// p.depth: metres, slightly blurred; p.depthN: a much smoother copy for normals, since under grazing wall-washer
+// light every tiny depth bump becomes a visible blotch
+function smoothDepth(p) {
+  blur(p.depth, p.dw, p.dh, 3);
+  p.depthN = Float32Array.from(p.depth);
+  for (let k = 0; k < 3; k++) blurEdge(p.depthN, p.dw, p.dh, 10, 0.04);
+}
+// canvas -> { depth (metres), dw, dh }, from the local model or from Nano Banana 3
+async function depthOf(canvas) {
+  const S = depthShort(), s = S / Math.min(canvas.width, canvas.height);
+  if ($('#depthRes').value === 'nb3') return nb3Depth(canvas, Math.round(canvas.width * s), Math.round(canvas.height * s));
+  const est = await loadEstimator();
+  // short side = S, so the processor (keep_aspect_ratio, multiple of 14) barely rescales: depth map ≈ photo shape at S
+  (est.processor.image_processor ?? est.processor).size = { width: S, height: S };
+  const small = scaled(canvas, s);
+  const url = URL.createObjectURL(await new Promise((r) => small.toBlob(r, 'image/jpeg', 0.9)));
+  const { predicted_depth: d } = await est(url);
+  URL.revokeObjectURL(url);
+  const [dh, dw] = d.dims.slice(-2);
+  return { depth: Float32Array.from(d.data), dw, dh };
+}
+const scaled = (src, s) => {
+  const c = Object.assign(document.createElement('canvas'), { width: Math.round(src.width * s), height: Math.round(src.height * s) });
+  c.getContext('2d').drawImage(src, 0, 0, c.width, c.height);
+  return c;
+};
+
+// ---------- Nano Banana 3 (Gemini API, with the user's own key; the key stays in this browser) ----------
+function geminiKey() {
+  let k = localStorage.getItem('geminiKey');
+  if (!k) {
+    k = prompt('Gemini-API-Schlüssel für Nano Banana 3 (kostenpflichtige Stufe, aistudio.google.com). Er wird nur in diesem Browser gespeichert und nur an Google geschickt.')?.trim();
+    if (k) localStorage.setItem('geminiKey', k);
+  }
+  return k;
+}
+const RATIOS = ['1:1', '4:3', '3:4', '3:2', '2:3', '16:9', '9:16', '5:4', '4:5', '21:9'];
+const ratioOf = (w, h) => RATIOS.reduce((b, r) => { const [x, y] = r.split(':'); const [bx, by] = b.split(':'); return Math.abs(Math.log((x / y) * (h / w))) < Math.abs(Math.log((bx / by) * (h / w))) ? r : b; });
+const b64 = (canvas, type = 'image/png') => canvas.toDataURL(type, 0.92).split(',')[1];
+// one Interactions call; returns the last image the model produced
+async function nb3(input, w, h, size = '1K') {
+  const r = await fetch('https://generativelanguage.googleapis.com/v1beta/interactions', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-goog-api-key': geminiKey(), 'Api-Revision': '2026-05-20' },
+    body: JSON.stringify({
+      model: 'gemini-nano-banana-3', input,
+      generation_config: { thinking_level: 'medium' },
+      response_format: { type: 'image', mime_type: 'image/png', image_size: size, aspect_ratio: ratioOf(w, h) },
+    }),
+  });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    if (r.status === 400 && /key/i.test(j.error?.message ?? '') || r.status === 401 || r.status === 403) localStorage.removeItem('geminiKey');
+    throw new Error(j.error?.message ?? `HTTP ${r.status}`);
+  }
+  const imgs = [], texts = [];
+  (function walk(o) {
+    if (!o || typeof o !== 'object') return;
+    if (o.type === 'image' && o.data) imgs.push(o);
+    else if (o.type === 'text' && o.text) texts.push(o.text);
+    else Object.values(o).forEach(walk);
+  })(j.steps?.filter((s) => s.type === 'model_output') ?? j);
+  if (!imgs.length && j.output_image?.data) imgs.push(j.output_image);
+  if (!imgs.length) throw new Error(texts.join(' ') || 'kein Bild zurückbekommen');
+  const img = new Image();
+  img.src = `data:${imgs.at(-1).mime_type ?? 'image/png'};base64,${imgs.at(-1).data}`;
+  await img.decode();
+  return img;
+}
+// resized copy of the image's pixels, without smoothing (blended colours would decode to wrong depths/labels)
+function pixels(img, w, h) {
+  const c = Object.assign(document.createElement('canvas'), { width: w, height: h }), x = c.getContext('2d', { willReadFrequently: true });
+  x.imageSmoothingEnabled = false;
+  x.drawImage(img, 0, 0, w, h);
+  return x.getImageData(0, 0, w, h).data;
+}
+// NB3 metric depth is a rainbow along the RGB cube edges black-red-yellow-green-cyan-blue-magenta-white;
+// arc length w in [0,1] -> metres = 10 ((1-w)^-1/2 - 1) (Google's decode_hilbert_depth, scale 0.3, p -3)
+// ponytail: sharp corners, the notebook rounds them with r = 10/255; only matters for colours right at a corner
+const PATH = [[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0], [0, 1, 1], [0, 0, 1], [1, 0, 1], [1, 1, 1]];
+function rainbowMetres(r, g, b) {
+  const c = [r, g, b];
+  let best = Infinity, w = 0;
+  for (let s = 0; s < 7; s++) {
+    const A = PATH[s], B = PATH[s + 1], ax = [0, 1, 2].find((k) => A[k] !== B[k]), dir = B[ax] - A[ax];
+    const t = Math.min(1, Math.max(0, (c[ax] - A[ax]) * dir));
+    let d = 0;
+    for (let k = 0; k < 3; k++) d += (c[k] - (k === ax ? A[k] + dir * t : A[k])) ** 2;
+    if (d < best) { best = d; w = (s + t) / 7; }
+  }
+  return 10 * ((1 - Math.min(w, 0.995)) ** -0.5 - 1);
+}
+const NB3_DEPTH = 'Produce a metric depth map of this image using a continuous rainbow gradient: black at 0m, dark red at 0.38m, red at 0.80m, orange at 1.28m, yellow at 1.83m, yellow-green at 2.47m, green at 3.23m, aquamarine at 4.14m, cyan at 5.28m, sky blue at 6.73m, blue at 8.71m, violet at 11.6m, magenta at 16.5m, pink at 27.4m, pale pink at 50m, and white at infinity. Blend depth smoothly without original colors, textures, or shadows. For transparent surfaces like glass, ignore them and predict the depth of the scene behind them.';
+async function nb3Depth(canvas, dw, dh) {
+  const src = scaled(canvas, Math.min(1, 1536 / Math.max(canvas.width, canvas.height)));
+  const img = await nb3([{ type: 'text', text: NB3_DEPTH }, { type: 'image', mime_type: 'image/jpeg', data: b64(src, 'image/jpeg') }], canvas.width, canvas.height);
+  const px = pixels(img, dw, dh), depth = new Float32Array(dw * dh), memo = new Map();
+  for (let q = 0; q < depth.length; q++) {
+    const key = (px[q * 4] << 16) | (px[q * 4 + 1] << 8) | px[q * 4 + 2];
+    let m = memo.get(key);
+    if (m === undefined) memo.set(key, (m = rainbowMetres(px[q * 4] / 255, px[q * 4 + 1] / 255, px[q * 4 + 2] / 255)));
+    depth[q] = m;
+  }
+  return { depth, dw, dh };
+}
 async function finishCapture() {
   if (!photos.length) return show('start');
   aligned = false;
   if (anchorMarker) scene.remove(anchorMarker);
   reticle.visible = false;
-  busy('KI-Tiefenmodell wird geladen …');
-  const est = await loadEstimator();
+  const cloud = $('#depthRes').value === 'nb3';
+  if (cloud && !geminiKey()) { busy(null); return show('start'); }
+  busy(cloud ? 'Tiefe kommt von Nano Banana 3 …' : 'KI-Tiefenmodell wird geladen …');
   for (const [i, p] of photos.entries()) {
     busy(`Tiefe wird berechnet … ${i + 1}/${photos.length}`);
-    // short side = S, so the processor (keep_aspect_ratio, multiple of 14) barely rescales: depth map ≈ photo shape at S
-    const S = +$('#depthRes').value, s = S / Math.min(p.w, p.h);
-    (est.processor.image_processor ?? est.processor).size = { width: S, height: S };
-    p.gw = MESH_W[S] ?? 160;
-    const small = Object.assign(document.createElement('canvas'), { width: Math.round(p.w * s), height: Math.round(p.h * s) });
-    small.getContext('2d').drawImage(p.canvas, 0, 0, small.width, small.height);
-    const url = URL.createObjectURL(await new Promise((r) => small.toBlob(r, 'image/jpeg', 0.9)));
-    const { predicted_depth: d } = await est(url);
-    URL.revokeObjectURL(url);
-    [p.dh, p.dw] = d.dims.slice(-2);
+    try { Object.assign(p, await depthOf(p.canvas)); }
+    catch (e) { busy(null); alert(`Tiefe fehlgeschlagen: ${e.message}`); return show('start'); }
+    p.gw = MESH_W[depthShort()] ?? 160;
     console.info(`photo ${i}: depth ${p.dw} x ${p.dh}`);
-    p.depth = Float32Array.from(d.data);
-    blur(p.depth, p.dw, p.dh, 3);
-    // normals come from a much smoother copy: under grazing wall-washer light every tiny depth bump becomes a visible blotch
-    p.depthN = Float32Array.from(p.depth);
-    for (let k = 0; k < 3; k++) blurEdge(p.depthN, p.dw, p.dh, 10, 0.04);
+    smoothDepth(p);
   }
   if (anchor) photos.forEach(calibrate);
   if (uploadMode) photos.forEach(selfCalibrate);
@@ -1315,6 +1412,7 @@ $('#del').onclick = () => { lamps.splice(0).forEach((l) => l.group.removeFromPar
 let pendingKind = 'halo';
 const lastKind = ['halo', 'schirm']; // [wall, floor]
 $('#add').onclick = () => {
+  if (eraseMode) $('#erase').onclick();
   if (free) snapToNearest();
   addMode = !addMode;
   if (!addMode && lamps[0]) pendingKind = lamps[0].kind;
@@ -1322,6 +1420,87 @@ $('#add').onclick = () => {
   $('#add').classList.toggle('on', addMode);
   $('#hint').classList.toggle('hidden', !addMode);
   $('#stage').classList.toggle('adding', addMode);
+};
+
+
+// ---------- editor: remove an object (Nano Banana 3) ----------
+// tap -> NB3 segments the object under the finger -> mask, grown past shadows -> NB3 mask edit fills in what is
+// behind it -> only the masked pixels replace the photo -> new depth there, scaled to match the old depth around it
+// ponytail: only the current photo changes; the object stays in the other photos
+// separable dilation by r pixels with a running count per row/column
+function dilate(m, w, h, r) {
+  const t = new Uint8Array(m.length), o = new Uint8Array(m.length);
+  for (const [src, dst, n, len, at] of [[m, t, h, w, (a, b) => a * w + b], [t, o, w, h, (a, b) => b * w + a]]) {
+    for (let a = 0; a < n; a++) {
+      let c = 0;
+      for (let b = 0; b <= Math.min(r, len - 1); b++) c += src[at(a, b)];
+      for (let b = 0; b < len; b++) {
+        dst[at(a, b)] = c > 0 ? 1 : 0;
+        if (b + r + 1 < len) c += src[at(a, b + r + 1)];
+        if (b - r >= 0) c -= src[at(a, b - r)];
+      }
+    }
+  }
+  return o;
+}
+async function eraseAt(p, u, v) {
+  const k = Math.min(2048 / Math.max(p.w, p.h), 1), base = scaled(p.canvas, k), W = base.width, H = base.height;
+  busy('Objekt wird erkannt …');
+  const seg = await nb3([{ type: 'image', mime_type: 'image/jpeg', data: b64(base, 'image/jpeg') }, { type: 'text', text:
+    `Based on this image, generate an image of the corresponding segmentation map, where the one object or piece of furniture at point [${Math.round(v * 1000)}, ${Math.round(u * 1000)}] (as [y, x], normalized to 0-1000) is solid white, with all of its parts, and every other pixel is solid black. If there is no object at that point, just reply "Nothing to segment."` }], W, H);
+  const px = pixels(seg, W, H);
+  let mask = new Uint8Array(W * H), n = 0;
+  for (let q = 0; q < mask.length; q++) n += mask[q] = px[q * 4] + px[q * 4 + 1] + px[q * 4 + 2] > 381 ? 1 : 0;
+  if (n < 0.0005 * W * H || n > 0.6 * W * H) throw new Error('kein einzelnes Objekt an dieser Stelle gefunden');
+  mask = dilate(mask, W, H, Math.round(0.015 * Math.max(W, H))); // past contact shadows and the soft object edge
+  const mc = Object.assign(document.createElement('canvas'), { width: W, height: H }), mx = mc.getContext('2d'), md = mx.createImageData(W, H);
+  for (let q = 0; q < mask.length; q++) md.data.set(mask[q] ? [255, 255, 255, 255] : [0, 0, 0, 255], q * 4);
+  mx.putImageData(md, 0, 0);
+  busy('Objekt wird entfernt …');
+  const out = await nb3([
+    { type: 'image', mime_type: 'image/png', data: b64(base), annotations: [{ type: 'image_metadata', reference_type: 'base_image' }] },
+    { type: 'image', mime_type: 'image/png', data: b64(mc), annotations: [{ type: 'image_metadata', reference_type: 'mask' }] },
+    { type: 'text', text: 'Remove the object inside the masked area completely, together with its shadow and reflections. Fill the area with what is behind it, continuing the walls, floor, skirting boards and lighting of the room seamlessly and in the same perspective. Do not add anything new.' },
+  ], W, H, '2K');
+  // only the masked pixels change: the model may shift the rest slightly
+  for (let q = 0; q < mask.length; q++) md.data[q * 4 + 3] = mask[q] ? 255 : 0;
+  mx.putImageData(md, 0, 0);
+  const patch = Object.assign(document.createElement('canvas'), { width: p.w, height: p.h }), px2 = patch.getContext('2d');
+  px2.drawImage(out, 0, 0, p.w, p.h);
+  px2.globalCompositeOperation = 'destination-in';
+  px2.drawImage(mc, 0, 0, p.w, p.h);
+  p.canvas.getContext('2d').drawImage(patch, 0, 0);
+  busy('Tiefe wird neu berechnet …');
+  const d = await depthOf(p.canvas);
+  smoothDepth(d);
+  // new depth inside the mask, scaled so that it matches the old depth outside of it
+  const inMask = (x, y) => mask[Math.min(H - 1, Math.floor((y / p.dh) * H)) * W + Math.min(W - 1, Math.floor((x / p.dw) * W))];
+  const at = (x, y) => d.depth[Math.min(d.dh - 1, Math.round((y / (p.dh - 1)) * (d.dh - 1))) * d.dw + Math.min(d.dw - 1, Math.round((x / (p.dw - 1)) * (d.dw - 1)))];
+  const ratios = [];
+  for (let y = 0; y < p.dh; y += 2) for (let x = 0; x < p.dw; x += 2) if (!inMask(x, y)) ratios.push(p.depth[y * p.dw + x] / at(x, y));
+  const f = median(ratios);
+  for (let y = 0; y < p.dh; y++) for (let x = 0; x < p.dw; x++) if (inMask(x, y)) p.depth[y * p.dw + x] = at(x, y) * f;
+  p.depthN = Float32Array.from(p.depth);
+  for (let k = 0; k < 3; k++) blurEdge(p.depthN, p.dw, p.dh, 10, 0.04);
+  const vis = p.mesh.visible, old = p.mesh;
+  p.mesh = buildPhotoMesh(p);
+  p.mesh.visible = vis;
+  scene.remove(old);
+  old.geometry.dispose(); old.material.uniforms.map.value.dispose(); old.material.dispose();
+  scene.add(p.mesh);
+  lamps.forEach((l) => l.snap.clear());
+  buildThumbs();
+  $('#thumbs').children[current]?.classList.add('on');
+}
+let eraseMode = false;
+$('#erase').onclick = () => {
+  if (addMode) $('#add').onclick();
+  if (free) snapToNearest();
+  eraseMode = !eraseMode;
+  $('#hint').textContent = 'Tippe auf das Möbelstück, das aus diesem Foto verschwinden soll.';
+  $('#erase').classList.toggle('on', eraseMode);
+  $('#hint').classList.toggle('hidden', !eraseMode);
+  $('#stage').classList.toggle('adding', eraseMode);
 };
 
 // ---------- editor: picking ----------
@@ -1488,6 +1667,15 @@ $('#stage').addEventListener('pointerdown', (e) => { if (e.target === $('#stage'
 renderer.domElement.addEventListener('pointerdown', (e) => {
   if (flight || current < 0) return;
   if (addMode && free) return snapToNearest(); // placing works on a photo, not between two
+  if (eraseMode) {
+    if (free) return snapToNearest();
+    const hit = rayAt(e.clientX, e.clientY).intersectObject(photos[current].mesh)[0];
+    if (!hit?.uv || !geminiKey()) return;
+    const p = photos[current];
+    $('#erase').onclick();
+    eraseAt(p, hit.uv.x, 1 - hit.uv.y).catch((err) => alert(`Entfernen fehlgeschlagen: ${err.message}`)).finally(() => busy(null));
+    return;
+  }
   if (addMode) {
     const s = surfaceAt(e.clientX, e.clientY);
     if (!s || !(isFloor(s.n) || isWall(s.n))) return;

@@ -129,6 +129,7 @@
       <option value="266" selected>Niedrig: 350 × 266 Tiefenpunkte (4:3), schnell, Standard</option>
       <option value="518">Mittel: 686 × 518 Tiefenpunkte (4:3)</option>
       <option value="770">Hoch: 1022 × 770 Tiefenpunkte (4:3), langsam</option>
+      <option value="nb3">Nano Banana 3: metrische Tiefe aus der Cloud, eigener Gemini-API-Schlüssel nötig</option>
     </select>
   </label>
   <button id="example" class="example"><img src="examples/thumb.jpg" alt="" width="120" height="68"><span><b>Beispielraum ausprobieren</b>Wohnzimmer mit 3 Fotos, ohne eigene Bilder</span></button>
@@ -164,6 +165,7 @@
     <div id="hint" class="hidden">Wähle eine Stelle an der Wand für die Leuchte.</div>
     <div class="strip">
       <div id="thumbs"></div>
+      <button id="erase" title="Möbelstück aus dem Foto entfernen lassen (Nano Banana 3, eigener Gemini-API-Schlüssel)">Entfernen</button>
       <button id="add" class="primary">Leuchte setzen</button>
     </div>
   </div>
@@ -194,6 +196,6 @@
 
 <div id="busy"><div id="busyText">…</div></div>
 
-<script type="module" src="app.js?v=44"></script>
+<script type="module" src="app.js?v=45"></script>
 </body>
 </html>
